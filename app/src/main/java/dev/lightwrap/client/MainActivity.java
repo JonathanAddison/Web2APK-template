@@ -2,6 +2,7 @@ package dev.lightwrap.client;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.DownloadManager;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
@@ -24,6 +25,7 @@ import android.view.Window;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.PermissionRequest;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -61,6 +63,7 @@ public final class MainActivity extends Activity {
     private File cameraOutputFile;
 
     private PermissionRequest pendingWebPermissionRequest;
+    private AlertDialog pendingPermissionDialog;
     private String[] pendingWebResources = new String[0];
 
     private String startUrl;
@@ -152,7 +155,12 @@ public final class MainActivity extends Activity {
 
         CookieManager cookieManager = CookieManager.getInstance();
         cookieManager.setAcceptCookie(true);
-        cookieManager.setAcceptThirdPartyCookies(webView, false);
+        // Some SSO and embedded web apps rely on third-party cookies. Each APK
+        // still has its own app UID and private WebView data directory.
+        cookieManager.setAcceptThirdPartyCookies(webView, true);
+
+        // WebView debugging is intentionally disabled in distributed builds.
+        WebView.setWebContentsDebuggingEnabled(false);
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -178,6 +186,44 @@ public final class MainActivity extends Activity {
                 progressBar.setProgress(100);
                 progressBar.setVisibility(View.GONE);
                 super.onPageFinished(view, url);
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                // A Chromium renderer can be reclaimed by Android under memory pressure.
+                // Tear down the dead view completely and recreate it rather than leaving
+                // the Activity stuck on a blank page or crashing the host process.
+                String restoreUrl = view.getUrl();
+                if (filePathCallback != null) {
+                    filePathCallback.onReceiveValue(null);
+                    filePathCallback = null;
+                }
+                if (pendingWebPermissionRequest != null) {
+                    pendingWebPermissionRequest.deny();
+                    pendingWebPermissionRequest = null;
+                    pendingWebResources = new String[0];
+                }
+                if (pendingPermissionDialog != null) {
+                    pendingPermissionDialog.dismiss();
+                    pendingPermissionDialog = null;
+                }
+                ViewGroup parent = (ViewGroup) view.getParent();
+                if (parent != null) parent.removeView(view);
+                view.stopLoading();
+                view.setWebChromeClient(null);
+                view.setWebViewClient(null);
+                view.destroy();
+
+                webView = new WebView(MainActivity.this);
+                webView.setBackgroundColor(Color.BLACK);
+                root.addView(webView, 0, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                ));
+                configureWebView();
+                webView.loadUrl(TextUtils.isEmpty(restoreUrl) ? startUrl : restoreUrl);
+                showToast("موتور صفحه دوباره راه‌اندازی شد.");
+                return true;
             }
         });
 
@@ -232,6 +278,10 @@ public final class MainActivity extends Activity {
                     if (pendingWebPermissionRequest == request) {
                         pendingWebPermissionRequest = null;
                         pendingWebResources = new String[0];
+                        if (pendingPermissionDialog != null) {
+                            pendingPermissionDialog.dismiss();
+                            pendingPermissionDialog = null;
+                        }
                     }
                 });
             }
@@ -447,61 +497,74 @@ public final class MainActivity extends Activity {
             request.deny();
             return;
         }
-        if (!isTrustedOrigin(request.getOrigin())) {
+        if (!isSecureOrigin(request.getOrigin())) {
             request.deny();
             return;
         }
 
         ArrayList<String> allowedResources = new ArrayList<>();
-        ArrayList<String> androidPermissions = new ArrayList<>();
         for (String resource : request.getResources()) {
-            if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)) {
+            if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)
+                    || PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resource)) {
                 allowedResources.add(resource);
-                if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-                        != PackageManager.PERMISSION_GRANTED) {
-                    androidPermissions.add(Manifest.permission.RECORD_AUDIO);
-                }
-            } else if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resource)) {
-                allowedResources.add(resource);
-                if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
-                        != PackageManager.PERMISSION_GRANTED) {
-                    androidPermissions.add(Manifest.permission.CAMERA);
-                }
             }
         }
-
         if (allowedResources.isEmpty()) {
             request.deny();
             return;
         }
 
-        if (androidPermissions.isEmpty()) {
-            request.grant(allowedResources.toArray(new String[0]));
-            return;
-        }
-
         pendingWebPermissionRequest = request;
         pendingWebResources = allowedResources.toArray(new String[0]);
-        String[] permissions = androidPermissions.stream().distinct().toArray(String[]::new);
-        requestPermissions(permissions, REQUEST_WEB_PERMISSIONS);
+
+        StringBuilder requested = new StringBuilder();
+        if (allowedResources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)) {
+            requested.append("دوربین");
+        }
+        if (allowedResources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) {
+            if (requested.length() > 0) requested.append(" و ");
+            requested.append("میکروفون");
+        }
+        String origin = request.getOrigin().toString();
+
+        pendingPermissionDialog = new AlertDialog.Builder(this)
+                .setTitle("درخواست دسترسی صفحه")
+                .setMessage(origin + "\n\nبرای استفاده از " + requested + " اجازه می‌دهی؟")
+                .setNegativeButton("رد کردن", (dialog, which) -> denyPendingWebPermission(request))
+                .setPositiveButton("اجازه", (dialog, which) -> requestWebAndroidPermissions(request))
+                .setOnCancelListener(dialog -> denyPendingWebPermission(request))
+                .create();
+        pendingPermissionDialog.show();
     }
 
-    private boolean isTrustedOrigin(Uri origin) {
-        if (origin == null || !"https".equalsIgnoreCase(origin.getScheme())) return false;
-        Uri base = Uri.parse(startUrl);
-        String baseHost = base.getHost();
-        String requestHost = origin.getHost();
-        if (baseHost == null || requestHost == null) return false;
-        baseHost = baseHost.toLowerCase(Locale.ROOT);
-        requestHost = requestHost.toLowerCase(Locale.ROOT);
-        return requestHost.equals(baseHost) || requestHost.endsWith("." + baseHost);
+    private void requestWebAndroidPermissions(PermissionRequest request) {
+        if (pendingWebPermissionRequest != request) return;
+        pendingPermissionDialog = null;
+
+        ArrayList<String> androidPermissions = new ArrayList<>();
+        for (String resource : pendingWebResources) {
+            if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)
+                    && ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                    != PackageManager.PERMISSION_GRANTED) {
+                androidPermissions.add(Manifest.permission.RECORD_AUDIO);
+            }
+            if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resource)
+                    && ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                    != PackageManager.PERMISSION_GRANTED) {
+                androidPermissions.add(Manifest.permission.CAMERA);
+            }
+        }
+
+        if (androidPermissions.isEmpty()) {
+            grantPendingWebResources(request);
+        } else {
+            String[] permissions = androidPermissions.stream().distinct().toArray(String[]::new);
+            requestPermissions(permissions, REQUEST_WEB_PERMISSIONS);
+        }
     }
 
-    @Override
-    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode != REQUEST_WEB_PERMISSIONS || pendingWebPermissionRequest == null) return;
-
+    private void grantPendingWebResources(PermissionRequest request) {
+        if (pendingWebPermissionRequest != request) return;
         ArrayList<String> grantedResources = new ArrayList<>();
         for (String resource : pendingWebResources) {
             if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)
@@ -515,8 +578,6 @@ public final class MainActivity extends Activity {
                 grantedResources.add(resource);
             }
         }
-
-        PermissionRequest request = pendingWebPermissionRequest;
         pendingWebPermissionRequest = null;
         pendingWebResources = new String[0];
         if (grantedResources.isEmpty()) {
@@ -524,6 +585,29 @@ public final class MainActivity extends Activity {
         } else {
             request.grant(grantedResources.toArray(new String[0]));
         }
+    }
+
+    private void denyPendingWebPermission(PermissionRequest request) {
+        if (pendingWebPermissionRequest != request) return;
+        pendingWebPermissionRequest = null;
+        pendingWebResources = new String[0];
+        pendingPermissionDialog = null;
+        request.deny();
+    }
+
+    private boolean isSecureOrigin(Uri origin) {
+        return origin != null
+                && "https".equalsIgnoreCase(origin.getScheme())
+                && !TextUtils.isEmpty(origin.getHost());
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQUEST_WEB_PERMISSIONS || pendingWebPermissionRequest == null) return;
+
+        PermissionRequest request = pendingWebPermissionRequest;
+        grantPendingWebResources(request);
     }
 
     private void enqueueDownload(String url, String userAgent, String contentDisposition, String mimeType) {
@@ -609,6 +693,10 @@ public final class MainActivity extends Activity {
         if (pendingWebPermissionRequest != null) {
             pendingWebPermissionRequest.deny();
             pendingWebPermissionRequest = null;
+        }
+        if (pendingPermissionDialog != null) {
+            pendingPermissionDialog.dismiss();
+            pendingPermissionDialog = null;
         }
         if (webView != null) {
             webView.stopLoading();

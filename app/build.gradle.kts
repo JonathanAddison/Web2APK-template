@@ -10,6 +10,10 @@ val siteUrlB64 = providers.gradleProperty("SITE_URL_B64")
 val appName = providers.gradleProperty("APP_NAME").orElse("Site App").get()
 val appId = providers.gradleProperty("APP_ID").orElse("com.example.sitewrapper").get()
 val appVersion = providers.gradleProperty("APP_VERSION").orElse("1.0.0").get()
+val appVersionCode = providers.gradleProperty("APP_VERSION_CODE").orElse("1").get().toInt()
+
+val releaseKeystorePath = providers.environmentVariable("ANDROID_KEYSTORE_PATH").orNull?.takeIf { it.isNotBlank() }
+val hasPersistentReleaseKey = releaseKeystorePath != null
 
 android {
     namespace = "dev.lightwrap.client"
@@ -17,9 +21,9 @@ android {
 
     defaultConfig {
         applicationId = appId
-        minSdk = 24
+        minSdk = 28
         targetSdk = 36
-        versionCode = 1
+        versionCode = appVersionCode
         versionName = appVersion
 
         buildConfigField("String", "START_URL_B64", "\"$siteUrlB64\"")
@@ -28,6 +32,37 @@ android {
 
     buildFeatures {
         buildConfig = true
+        // AGP 9 defaults this off; resValue("string", "app_name", ...) needs it.
+        resValues = true
+    }
+
+    if (hasPersistentReleaseKey) {
+        signingConfigs {
+            create("siteRelease") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = providers.environmentVariable("ANDROID_KEYSTORE_PASSWORD").get()
+                keyAlias = providers.environmentVariable("ANDROID_KEY_ALIAS").get()
+                keyPassword = providers.environmentVariable("ANDROID_KEY_PASSWORD").get()
+            }
+        }
+    }
+
+    buildTypes {
+        getByName("release") {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            // Use a persistent keystore from GitHub Secrets when supplied.
+            // Otherwise use the runner's debug key for installable testing APKs.
+            signingConfig = if (hasPersistentReleaseKey) {
+                signingConfigs.getByName("siteRelease")
+            } else {
+                signingConfigs.getByName("debug")
+            }
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
     }
 
     compileOptions {

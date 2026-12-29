@@ -1,38 +1,61 @@
-# Website-to-APK wrapper
+# Lightweight isolated Website APK wrapper
 
-This repository builds a lightweight Android WebView app for one HTTPS website. The APK loads the website at runtime; it does not crawl the site or turn its server-side code into an offline native application.
+This project builds a small native Android shell around the device's Android System WebView. The site HTML, CSS, JavaScript and media are loaded from the server at runtime; this is not an offline copy of the website.
 
-## Build on GitHub
+## Three separate accounts / isolated app instances
 
-1. Create a GitHub repository and upload the contents of this folder to its root.
+Build each APK with a **different `package_id`**. For example:
+
+- `com.example.portal.accountone`
+- `com.example.portal.accounttwo`
+- `com.example.portal.accountthree`
+
+Android assigns installed apps separate Linux UIDs and private app data areas. Different application IDs therefore give each installed APK its own WebView cookies, local storage, IndexedDB, cache and app files. Sign in to a different website account in each APK. Do not reuse the same package ID when you need the apps installed side by side.
+
+The wrapper does not copy, sync or share cookies between these APKs. Third-party cookies are enabled inside each app for compatibility with embedded SSO; that does not merge storage across different package IDs.
+
+## Build on GitHub Actions
+
+1. Put the contents of this folder at the root of a GitHub repository.
 2. Open **Actions** → **Build website Android APK** → **Run workflow**.
-3. Enter the HTTPS URL, app label, unique package ID, and version.
-4. Open the finished run and download the `website-apk-*` artifact. The archive contains the debug APK and its SHA-256 checksum.
+3. Enter the HTTPS site URL, app label, a **unique** package ID, version name and version code.
+4. Download the `website-apk-*` artifact from the completed run. It contains a minified, resource-shrunk APK plus a SHA-256 checksum.
 
-The generated debug APK is signed with the standard Android debug key and can be installed for testing. A Play Store or production release should be built as a separately signed release APK/AAB using a private keystore stored in GitHub Secrets.
+### Persistent signing for upgrades
 
-## Included behavior
+For repeat builds of the **same** package ID that must install as updates without uninstalling and losing app data, create a private Android keystore and add these GitHub Actions repository secrets:
 
-- HTTP/HTTPS navigation, including links to other domains and `target="_blank"`, is routed back into the app's WebView.
-- HTML file inputs use Android's system document picker and support multiple selection.
-- Image inputs also offer a camera capture intent; audio inputs can offer a compatible recorder intent when one is installed.
-- Web pages can request microphone/camera access through WebView permissions. Android runtime permission is requested only after the page asks, and only HTTPS origins on the configured host or its subdomains can receive it.
-- HTTP/HTTPS downloads use Android `DownloadManager`, carry the WebView user agent and available session cookies, and save to the public Downloads folder.
-- The app uses a dark Android theme and enables WebView algorithmic darkening when the installed WebView supports it.
-- Cleartext HTTP, mixed content, local file access from web content, third-party cookies, and WebView debugging are disabled.
+- `ANDROID_KEYSTORE_BASE64` — base64-encoded `.jks` or `.keystore` file
+- `ANDROID_KEYSTORE_PASSWORD`
+- `ANDROID_KEY_ALIAS`
+- `ANDROID_KEY_PASSWORD`
 
-## Known boundaries
+When those secrets are absent, Actions signs the APK with the runner's debug key for testing. That key is ephemeral, so the resulting APK is not suitable for in-place upgrades across separate workflow runs. Different package IDs can still be installed side by side. Never commit a keystore or its passwords to the repository.
 
-- The website itself must support mobile layouts and the relevant upload/audio/camera HTML or Web APIs. A wrapper cannot invent website features that are absent from the site.
-- The page and its CSS/JavaScript/assets are fetched from the website when the app runs, so this is not an offline snapshot.
-- Ordinary HTTP/HTTPS downloads are handled. `blob:` downloads and custom website-specific download APIs need site-specific JavaScript integration and are not covered by the generic DownloadManager listener.
-- `mailto:`, `tel:`, and other non-HTTP schemes are handed to their matching Android app; they cannot be displayed as ordinary web pages inside WebView.
-- Third-party cookies are disabled by default. A site that depends on cross-site embedded login may need a deliberate policy change.
-- The workflow builds a debug APK, not a Play Store release. Keep signing keys out of the repository.
+## Included native integrations
+
+- All HTTP/HTTPS page links, including other domains, remain in the app's WebView. `target="_blank"` popups are forwarded into the primary view.
+- HTML file input supports Android's system document picker and multiple selection.
+- Image input can offer camera capture; audio input can offer a system recorder when one is installed.
+- Web camera/microphone requests are limited to HTTPS origins and show an in-app origin-specific consent dialog before Android runtime permission is requested.
+- HTTP/HTTPS downloads use Android `DownloadManager` and include the WebView user agent and available cookies.
+- Full dark Android shell plus WebView algorithmic darkening when supported by the installed WebView.
+- Hardware acceleration is enabled. If Android kills a WebView renderer under memory pressure, the app tears down and recreates the view instead of retaining a dead renderer.
+- Mixed content, cleartext traffic, local file access from web content, app backup and WebView debugging are disabled.
+
+## Compatibility, performance and limits
+
+- **Minimum Android: API 28 (Android 9).** Compile/target SDK: 36.
+- The APK does not bundle Chromium or an NDK library. Android System WebView supplies the Chromium renderer and is updated independently by the device vendor / Play Store. This keeps the APK small and lets it use a newer engine without rebuilding the wrapper. The installed WebView provider and Android version still determine which browser APIs are available.
+- WebView is not identical to the full Chrome browser. Sites that require browser-only APIs, unsupported DRM, custom certificates, special WebAuthn/Passkey flows, WebUSB/WebBluetooth, or browser extensions may not behave exactly as they do in Chrome. No generic wrapper can guarantee that every site accepts WebView or never throttles / blocks it.
+- Actual smoothness depends on the device GPU/RAM, installed WebView version, network, and the site's JavaScript. The wrapper avoids embedding a second browser engine and keeps its native layer small; it cannot make a server-heavy page or poorly optimized website render instantly.
+- Standard HTTP/HTTPS downloads are supported. `blob:` downloads and website-specific fetch/stream download mechanisms need site-specific integration.
+- The site must itself implement responsive layouts and the relevant upload, camera, microphone and audio features.
+- Non-web schemes such as `mailto:` and `tel:` are handed to their matching Android app rather than rendered as web pages.
 
 ## Build stack
 
 - Android Gradle Plugin 9.5.3 / Gradle 9.6.0 / JDK 17
-- Android compile/target SDK 36; minimum SDK 24
-- AndroidX WebKit 1.18.0 and AndroidX Core 1.19.1
-- GitHub Actions with read-only repository contents permission
+- Android compile/target SDK 36; **minimum SDK 28**
+- AndroidX WebKit 1.18.0 (latest stable in the selected stack) and AndroidX Core 1.19.1
+- Java Android host; no Compose, bundled Chromium, NDK or custom native `.so` libraries
