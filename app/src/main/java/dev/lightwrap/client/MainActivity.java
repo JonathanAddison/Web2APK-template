@@ -1,0 +1,622 @@
+package dev.lightwrap.client;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.DownloadManager;
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Bitmap;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.Message;
+import android.provider.MediaStore;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.webkit.CookieManager;
+import android.webkit.DownloadListener;
+import android.webkit.PermissionRequest;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+import android.widget.ProgressBar;
+import android.widget.Toast;
+
+import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
+import androidx.core.view.WindowCompat;
+import androidx.webkit.WebSettingsCompat;
+import androidx.webkit.WebViewFeature;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.Locale;
+import java.util.Set;
+
+public final class MainActivity extends Activity {
+    private static final int REQUEST_FILE_CHOOSER = 4101;
+    private static final int REQUEST_WEB_PERMISSIONS = 4102;
+
+    private FrameLayout root;
+    private WebView webView;
+    private ProgressBar progressBar;
+
+    private ValueCallback<Uri[]> filePathCallback;
+    private Uri cameraOutputUri;
+    private File cameraOutputFile;
+
+    private PermissionRequest pendingWebPermissionRequest;
+    private String[] pendingWebResources = new String[0];
+
+    private String startUrl;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        startUrl = decodeStartUrl();
+        Window window = getWindow();
+        WindowCompat.setDecorFitsSystemWindows(window, true);
+        window.setStatusBarColor(Color.BLACK);
+        window.setNavigationBarColor(Color.BLACK);
+        window.getDecorView().setSystemUiVisibility(0);
+
+        root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
+
+        webView = new WebView(this);
+        webView.setBackgroundColor(Color.BLACK);
+        root.addView(webView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+
+        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(100);
+        progressBar.setProgress(0);
+        progressBar.setProgressTintList(android.content.res.ColorStateList.valueOf(Color.rgb(128, 203, 196)));
+        progressBar.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(Color.rgb(128, 203, 196)));
+        FrameLayout.LayoutParams progressParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(2),
+                Gravity.TOP
+        );
+        root.addView(progressBar, progressParams);
+        setContentView(root);
+
+        configureWebView();
+
+        if (savedInstanceState != null && webView.restoreState(savedInstanceState) != null) {
+            // Restored WebView history/state.
+        } else {
+            webView.loadUrl(startUrl);
+        }
+    }
+
+    private int dp(float value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private String decodeStartUrl() {
+        try {
+            byte[] decoded = android.util.Base64.decode(BuildConfig.START_URL_B64, android.util.Base64.DEFAULT);
+            String value = new String(decoded, StandardCharsets.UTF_8).trim();
+            Uri uri = Uri.parse(value);
+            if (!"https".equalsIgnoreCase(uri.getScheme()) || TextUtils.isEmpty(uri.getHost())) {
+                return "https://example.com";
+            }
+            return value;
+        } catch (RuntimeException error) {
+            return "https://example.com";
+        }
+    }
+
+    private void configureWebView() {
+        WebSettings settings = webView.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setLoadsImagesAutomatically(true);
+        settings.setJavaScriptCanOpenWindowsAutomatically(true);
+        settings.setSupportMultipleWindows(true);
+        settings.setMediaPlaybackRequiresUserGesture(true);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(true);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        settings.setBuiltInZoomControls(false);
+        settings.setDisplayZoomControls(false);
+        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            settings.setSafeBrowsingEnabled(true);
+        }
+
+        // The Android theme is dark. WebView first honors the site's own dark CSS,
+        // then applies algorithmic darkening when the site has no dark theme.
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+            WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, true);
+        }
+
+        CookieManager cookieManager = CookieManager.getInstance();
+        cookieManager.setAcceptCookie(true);
+        cookieManager.setAcceptThirdPartyCookies(webView, false);
+
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return routeNavigation(request.getUrl());
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                return routeNavigation(Uri.parse(url));
+            }
+
+            @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                progressBar.setVisibility(View.VISIBLE);
+                progressBar.setProgress(5);
+                super.onPageStarted(view, url, favicon);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                CookieManager.getInstance().flush();
+                progressBar.setProgress(100);
+                progressBar.setVisibility(View.GONE);
+                super.onPageFinished(view, url);
+            }
+        });
+
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                progressBar.setProgress(newProgress);
+                if (newProgress >= 100) {
+                    progressBar.setVisibility(View.GONE);
+                } else if (progressBar.getVisibility() != View.VISIBLE) {
+                    progressBar.setVisibility(View.VISIBLE);
+                }
+            }
+
+            @Override
+            public boolean onShowFileChooser(
+                    WebView view,
+                    ValueCallback<Uri[]> callback,
+                    FileChooserParams params
+            ) {
+                if (filePathCallback != null) {
+                    filePathCallback.onReceiveValue(null);
+                }
+                filePathCallback = callback;
+                cameraOutputUri = null;
+                cameraOutputFile = null;
+
+                try {
+                    launchFileChooser(params);
+                    return true;
+                } catch (Exception error) {
+                    filePathCallback = null;
+                    callback.onReceiveValue(null);
+                    showToast("باز کردن انتخاب‌گر فایل ممکن نشد.");
+                    return false;
+                }
+            }
+
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
+                return routePopupIntoMainWebView(resultMsg);
+            }
+
+            @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                runOnUiThread(() -> handleWebPermissionRequest(request));
+            }
+
+            @Override
+            public void onPermissionRequestCanceled(PermissionRequest request) {
+                runOnUiThread(() -> {
+                    if (pendingWebPermissionRequest == request) {
+                        pendingWebPermissionRequest = null;
+                        pendingWebResources = new String[0];
+                    }
+                });
+            }
+        });
+
+        webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) ->
+                enqueueDownload(url, userAgent, contentDisposition, mimeType)
+        );
+
+        webView.setFocusable(true);
+        webView.setFocusableInTouchMode(true);
+    }
+
+    /**
+     * All ordinary web links (including links to other domains) stay in this WebView.
+     * Non-web schemes such as tel: and mailto: are handed to their matching Android app.
+     */
+    private boolean routeNavigation(Uri uri) {
+        String scheme = uri.getScheme();
+        if (scheme == null) return true;
+
+        if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)
+                || "about".equalsIgnoreCase(scheme)
+                || "data".equalsIgnoreCase(scheme)
+                || "blob".equalsIgnoreCase(scheme)
+                || "javascript".equalsIgnoreCase(scheme)) {
+            return false;
+        }
+
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+            startActivity(intent);
+        } catch (ActivityNotFoundException | SecurityException error) {
+            showToast("برای این نوع لینک برنامه‌ای پیدا نشد.");
+        }
+        return true;
+    }
+
+    private boolean routePopupIntoMainWebView(Message resultMsg) {
+        if (resultMsg == null || !(resultMsg.obj instanceof WebView.WebViewTransport)) {
+            return false;
+        }
+
+        WebView popup = new WebView(this);
+        popup.setVisibility(View.INVISIBLE);
+        popup.getSettings().setJavaScriptEnabled(true);
+        popup.getSettings().setDomStorageEnabled(true);
+        root.addView(popup, new FrameLayout.LayoutParams(1, 1));
+
+        final boolean[] forwarded = {false};
+        WebViewClient popupClient = new WebViewClient() {
+            private void forward(String url) {
+                if (forwarded[0] || url == null || "about:blank".equals(url)) return;
+                forwarded[0] = true;
+                Uri destination = Uri.parse(url);
+                if ("http".equalsIgnoreCase(destination.getScheme())
+                        || "https".equalsIgnoreCase(destination.getScheme())) {
+                    webView.loadUrl(url);
+                } else {
+                    routeNavigation(destination);
+                }
+                root.removeView(popup);
+                popup.destroy();
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                forward(request.getUrl().toString());
+                return true;
+            }
+
+            @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                forward(url);
+            }
+        };
+        popup.setWebViewClient(popupClient);
+
+        WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+        transport.setWebView(popup);
+        resultMsg.sendToTarget();
+        return true;
+    }
+
+    private void launchFileChooser(WebChromeClient.FileChooserParams params) throws IOException {
+        String[] acceptedTypes = normalizeAcceptTypes(params.getAcceptTypes());
+        boolean acceptsImage = acceptsMime(acceptedTypes, "image/");
+        boolean acceptsAudio = acceptsMime(acceptedTypes, "audio/");
+
+        Intent documentPicker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        documentPicker.addCategory(Intent.CATEGORY_OPENABLE);
+        documentPicker.setType(acceptedTypes.length == 1 ? acceptedTypes[0] : "*/*");
+        if (acceptedTypes.length > 1) {
+            documentPicker.putExtra(Intent.EXTRA_MIME_TYPES, acceptedTypes);
+        }
+        if (params.getMode() == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) {
+            documentPicker.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        }
+
+        Intent chooser = Intent.createChooser(documentPicker, "انتخاب فایل");
+        ArrayList<Intent> extraIntents = new ArrayList<>();
+
+        if (acceptsImage) {
+            Intent cameraIntent = createCameraIntent();
+            if (cameraIntent != null) extraIntents.add(cameraIntent);
+        }
+
+        if (acceptsAudio) {
+            Intent recorderIntent = new Intent("android.provider.MediaStore.RECORD_SOUND");
+            if (recorderIntent.resolveActivity(getPackageManager()) != null) {
+                extraIntents.add(recorderIntent);
+            }
+        }
+
+        if (!extraIntents.isEmpty()) {
+            chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, extraIntents.toArray(new Intent[0]));
+        }
+
+        startActivityForResult(chooser, REQUEST_FILE_CHOOSER);
+    }
+
+    private Intent createCameraIntent() throws IOException {
+        Intent capture = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+        if (capture.resolveActivity(getPackageManager()) == null) return null;
+
+        File captureDir = new File(getCacheDir(), "captures");
+        if (!captureDir.exists() && !captureDir.mkdirs()) {
+            throw new IOException("Cannot create capture directory");
+        }
+        cameraOutputFile = File.createTempFile("site_photo_", ".jpg", captureDir);
+        cameraOutputUri = FileProvider.getUriForFile(
+                this,
+                getPackageName() + ".fileprovider",
+                cameraOutputFile
+        );
+
+        capture.putExtra(MediaStore.EXTRA_OUTPUT, cameraOutputUri);
+        capture.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        return capture;
+    }
+
+    private String[] normalizeAcceptTypes(String[] rawTypes) {
+        Set<String> types = new LinkedHashSet<>();
+        if (rawTypes != null) {
+            for (String raw : rawTypes) {
+                if (raw == null) continue;
+                for (String part : raw.split(",")) {
+                    String value = part.trim().toLowerCase(Locale.ROOT);
+                    if (value.matches("[a-z0-9.+*-]+/[a-z0-9.+*-]+")) {
+                        types.add(value);
+                    }
+                }
+            }
+        }
+        if (types.isEmpty()) types.add("*/*");
+        return types.toArray(new String[0]);
+    }
+
+    private boolean acceptsMime(String[] acceptedTypes, String prefix) {
+        for (String type : acceptedTypes) {
+            if ("*/*".equals(type) || type.startsWith(prefix)) return true;
+        }
+        return false;
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQUEST_FILE_CHOOSER) return;
+
+        Uri[] results = null;
+        if (resultCode == RESULT_OK) {
+            if (cameraOutputUri != null && isUsableUri(cameraOutputUri)) {
+                results = new Uri[]{cameraOutputUri};
+            } else if (data != null && data.getClipData() != null) {
+                ClipData clipData = data.getClipData();
+                results = new Uri[clipData.getItemCount()];
+                for (int i = 0; i < clipData.getItemCount(); i++) {
+                    results[i] = clipData.getItemAt(i).getUri();
+                }
+            } else if (data != null && data.getData() != null) {
+                results = new Uri[]{data.getData()};
+            }
+        }
+
+        if (filePathCallback != null) {
+            filePathCallback.onReceiveValue(results);
+            filePathCallback = null;
+        }
+
+        boolean selectedCameraFile = results != null && results.length > 0
+                && cameraOutputUri != null && cameraOutputUri.equals(results[0]);
+        if (!selectedCameraFile && cameraOutputFile != null) {
+            // An unused camera capture should not remain in the app cache.
+            //noinspection ResultOfMethodCallIgnored
+            cameraOutputFile.delete();
+        }
+        cameraOutputUri = null;
+        cameraOutputFile = null;
+    }
+
+    private boolean isUsableUri(Uri uri) {
+        try (android.os.ParcelFileDescriptor descriptor = getContentResolver().openFileDescriptor(uri, "r")) {
+            return descriptor != null && descriptor.getStatSize() > 0;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private void handleWebPermissionRequest(PermissionRequest request) {
+        if (request == null) return;
+        if (pendingWebPermissionRequest != null) {
+            request.deny();
+            return;
+        }
+        if (!isTrustedOrigin(request.getOrigin())) {
+            request.deny();
+            return;
+        }
+
+        ArrayList<String> allowedResources = new ArrayList<>();
+        ArrayList<String> androidPermissions = new ArrayList<>();
+        for (String resource : request.getResources()) {
+            if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)) {
+                allowedResources.add(resource);
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    androidPermissions.add(Manifest.permission.RECORD_AUDIO);
+                }
+            } else if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resource)) {
+                allowedResources.add(resource);
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    androidPermissions.add(Manifest.permission.CAMERA);
+                }
+            }
+        }
+
+        if (allowedResources.isEmpty()) {
+            request.deny();
+            return;
+        }
+
+        if (androidPermissions.isEmpty()) {
+            request.grant(allowedResources.toArray(new String[0]));
+            return;
+        }
+
+        pendingWebPermissionRequest = request;
+        pendingWebResources = allowedResources.toArray(new String[0]);
+        String[] permissions = androidPermissions.stream().distinct().toArray(String[]::new);
+        requestPermissions(permissions, REQUEST_WEB_PERMISSIONS);
+    }
+
+    private boolean isTrustedOrigin(Uri origin) {
+        if (origin == null || !"https".equalsIgnoreCase(origin.getScheme())) return false;
+        Uri base = Uri.parse(startUrl);
+        String baseHost = base.getHost();
+        String requestHost = origin.getHost();
+        if (baseHost == null || requestHost == null) return false;
+        baseHost = baseHost.toLowerCase(Locale.ROOT);
+        requestHost = requestHost.toLowerCase(Locale.ROOT);
+        return requestHost.equals(baseHost) || requestHost.endsWith("." + baseHost);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQUEST_WEB_PERMISSIONS || pendingWebPermissionRequest == null) return;
+
+        ArrayList<String> grantedResources = new ArrayList<>();
+        for (String resource : pendingWebResources) {
+            if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)
+                    && ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                    == PackageManager.PERMISSION_GRANTED) {
+                grantedResources.add(resource);
+            }
+            if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resource)
+                    && ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                    == PackageManager.PERMISSION_GRANTED) {
+                grantedResources.add(resource);
+            }
+        }
+
+        PermissionRequest request = pendingWebPermissionRequest;
+        pendingWebPermissionRequest = null;
+        pendingWebResources = new String[0];
+        if (grantedResources.isEmpty()) {
+            request.deny();
+        } else {
+            request.grant(grantedResources.toArray(new String[0]));
+        }
+    }
+
+    private void enqueueDownload(String url, String userAgent, String contentDisposition, String mimeType) {
+        Uri uri = Uri.parse(url);
+        String scheme = uri.getScheme();
+        if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
+            showToast("این نوع لینک دانلود مستقیم پشتیبانی نمی‌شود.");
+            return;
+        }
+
+        try {
+            String fileName = android.webkit.URLUtil.guessFileName(url, contentDisposition, mimeType);
+            fileName = sanitizeFileName(fileName);
+            DownloadManager.Request request = new DownloadManager.Request(uri);
+            request.setTitle(fileName);
+            request.setDescription("در حال دریافت فایل");
+            request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            request.setAllowedOverMetered(true);
+            request.setAllowedOverRoaming(false);
+            request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
+            if (!TextUtils.isEmpty(mimeType)) request.setMimeType(mimeType);
+            if (!TextUtils.isEmpty(userAgent)) request.addRequestHeader("User-Agent", userAgent);
+
+            String cookie = CookieManager.getInstance().getCookie(url);
+            if (!TextUtils.isEmpty(cookie)) request.addRequestHeader("Cookie", cookie);
+            String referer = webView.getUrl();
+            if (!TextUtils.isEmpty(referer)) request.addRequestHeader("Referer", referer);
+
+            DownloadManager manager = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+            if (manager == null) throw new IllegalStateException("Download service unavailable");
+            manager.enqueue(request);
+            showToast("دانلود به پوشهٔ Downloads اضافه شد.");
+        } catch (Exception error) {
+            showToast("شروع دانلود ممکن نشد.");
+        }
+    }
+
+    private String sanitizeFileName(String name) {
+        String safe = name == null ? "download" : name;
+        safe = safe.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").trim();
+        if (safe.isEmpty() || ".".equals(safe) || "..".equals(safe)) safe = "download";
+        if (safe.length() > 120) safe = safe.substring(0, 120);
+        return safe;
+    }
+
+    private void showToast(String message) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (webView != null && webView.canGoBack()) {
+            webView.goBack();
+        } else {
+            super.onBackPressed();
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (webView != null) webView.onResume();
+    }
+
+    @Override
+    protected void onPause() {
+        if (webView != null) webView.onPause();
+        super.onPause();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        if (webView != null) webView.saveState(outState);
+        super.onSaveInstanceState(outState);
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (filePathCallback != null) {
+            filePathCallback.onReceiveValue(null);
+            filePathCallback = null;
+        }
+        if (pendingWebPermissionRequest != null) {
+            pendingWebPermissionRequest.deny();
+            pendingWebPermissionRequest = null;
+        }
+        if (webView != null) {
+            webView.stopLoading();
+            webView.setWebChromeClient(null);
+            webView.setWebViewClient(null);
+            webView.destroy();
+            webView = null;
+        }
+        super.onDestroy();
+    }
+}
