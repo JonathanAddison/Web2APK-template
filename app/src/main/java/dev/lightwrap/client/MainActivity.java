@@ -476,6 +476,7 @@ public final class MainActivity extends Activity {
             );
             return;
         }
+        if (translationBridge != null) translationBridge.armForUserGesture();
         String script = "(function(){"
                 + "if(!document.body||!window.NativePageTranslator)return;"
                 + "var nodes=[],texts=[],total=0;"
