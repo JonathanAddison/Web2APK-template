@@ -57,6 +57,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
@@ -72,6 +73,7 @@ public final class MainActivity extends Activity {
     private SharedPreferences preferences;
     private PageTranslationBridge translationBridge;
     private boolean pageTranslated;
+    private ProxyDiscovery proxyDiscovery;
 
     private ValueCallback<Uri[]> filePathCallback;
     private Uri cameraOutputUri;
@@ -539,6 +541,7 @@ public final class MainActivity extends Activity {
                 .setTitle("پروکسی داخلی WebView")
                 .setView(form)
                 .setNegativeButton("انصراف", null)
+                .setNeutralButton("یافتن پراکسی‌های فعال", (ignored, which) -> discoverWorkingProxies())
                 .setPositiveButton("ذخیره", null)
                 .create();
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
@@ -557,6 +560,65 @@ public final class MainActivity extends Activity {
             applyProxySettings(true, null);
         }));
         dialog.show();
+    }
+
+    private void discoverWorkingProxies() {
+        if (proxyDiscovery != null) proxyDiscovery.close();
+        proxyDiscovery = new ProxyDiscovery();
+
+        AlertDialog progress = new AlertDialog.Builder(this)
+                .setTitle("بررسی پراکسی‌های عمومی")
+                .setMessage("فهرست دریافت می‌شود و اتصال HTTPS هر پراکسی جداگانه آزمایش خواهد شد. این کار ممکن است تا حدود یک دقیقه طول بکشد.")
+                .setNegativeButton("لغو", (dialog, which) -> {
+                    if (proxyDiscovery != null) {
+                        proxyDiscovery.close();
+                        proxyDiscovery = null;
+                    }
+                })
+                .create();
+        progress.setOnCancelListener(dialog -> {
+            if (proxyDiscovery != null) {
+                proxyDiscovery.close();
+                proxyDiscovery = null;
+            }
+        });
+        progress.show();
+
+        ProxyDiscovery activeDiscovery = proxyDiscovery;
+        activeDiscovery.start((working, error) -> {
+            if (isFinishing() || isDestroyed() || activeDiscovery != proxyDiscovery) return;
+            progress.dismiss();
+            proxyDiscovery = null;
+            activeDiscovery.close();
+
+            if (working == null || working.isEmpty()) {
+                showToast(TextUtils.isEmpty(error)
+                        ? "در این نوبت پراکسی قابل استفاده‌ای پیدا نشد."
+                        : error);
+                return;
+            }
+
+            String[] labels = new String[working.size()];
+            for (int i = 0; i < working.size(); i++) {
+                labels[i] = working.get(i).displayName();
+            }
+            new AlertDialog.Builder(this)
+                    .setTitle("پراکسی‌های تأییدشده (" + working.size() + ")")
+                    .setItems(labels, (dialog, which) -> {
+                        ProxyDiscovery.ProxyEntry selected = working.get(which);
+                        preferences.edit()
+                                .putBoolean("proxy_enabled", true)
+                                .putString("proxy_endpoint", selected.endpoint())
+                                .putString("proxy_selected_country", selected.country)
+                                .putString("proxy_selected_country_code", selected.countryCode)
+                                .apply();
+                        applyProxySettings(true, null);
+                        showToast("پراکسی " + (TextUtils.isEmpty(selected.country)
+                                ? "انتخاب‌شده" : selected.country) + " انتخاب شد.");
+                    })
+                    .setNegativeButton("بستن", null)
+                    .show();
+        });
     }
 
     private boolean isValidProxyEndpoint(String value) {
@@ -986,6 +1048,10 @@ public final class MainActivity extends Activity {
         if (pendingPermissionDialog != null) {
             pendingPermissionDialog.dismiss();
             pendingPermissionDialog = null;
+        }
+        if (proxyDiscovery != null) {
+            proxyDiscovery.close();
+            proxyDiscovery = null;
         }
         if (translationBridge != null) {
             translationBridge.close();
