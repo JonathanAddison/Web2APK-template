@@ -38,8 +38,8 @@ public final class ProxyDiscovery implements AutoCloseable {
             "https://cdn.jsdelivr.net/gh/proxyscrape/free-proxy-list@main/proxies/protocols/https/data.json";
     private static final String VERIFY_URL = "https://api.ipify.org?format=json";
     private static final int MAX_CATALOG_BYTES = 2 * 1024 * 1024;
-    private static final int MAX_CANDIDATES = 60;
-    private static final int MAX_RESULTS = 20;
+    private static final int MAX_CANDIDATES = 120;
+    private static final int MAX_RESULTS = 30;
     private static final int CONNECT_TIMEOUT_MS = 4500;
     private static final int READ_TIMEOUT_MS = 4500;
 
@@ -218,10 +218,25 @@ public final class ProxyDiscovery implements AutoCloseable {
 
     private static boolean isValidIpLiteral(String value) {
         if (TextUtils.isEmpty(value) || value.length() > 45) return false;
-        // The catalog and verification endpoint provide literal IP addresses;
-        // hostnames are deliberately rejected to avoid arbitrary DNS targets.
-        return value.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")
-                || value.matches("[0-9a-fA-F:]+");
+        // Reject hostnames and malformed IPv4 literals before opening sockets.
+        if (value.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")) {
+            String[] octets = value.split("\\.");
+            for (String octet : octets) {
+                try {
+                    int number = Integer.parseInt(octet);
+                    if (number < 0 || number > 255) return false;
+                } catch (NumberFormatException ignored) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (!value.contains(":") || !value.matches("[0-9a-fA-F:]+")) return false;
+        try {
+            return java.net.InetAddress.getByName(value) instanceof java.net.Inet6Address;
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     @Override
