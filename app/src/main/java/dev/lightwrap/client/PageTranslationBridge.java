@@ -1,6 +1,7 @@
 package dev.lightwrap.client;
 
 import android.app.Activity;
+import android.os.SystemClock;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
 import android.widget.Toast;
@@ -37,7 +38,7 @@ public final class PageTranslationBridge {
     private Translator translator;
     private String targetLanguage;
     private int generation;
-    private boolean requestArmed;
+    private long requestArmedUntil;
 
     public PageTranslationBridge(
             @NonNull Activity activity,
@@ -64,15 +65,15 @@ public final class PageTranslationBridge {
 
     /** Arms exactly one bridge call after the user taps the native Translate button. */
     public void armForUserGesture() {
-        requestArmed = true;
+        requestArmedUntil = SystemClock.elapsedRealtime() + 5000L;
     }
 
     @JavascriptInterface
     public void translatePage(String textArrayJson) {
         final String payload = textArrayJson == null ? "[]" : textArrayJson;
         activity.runOnUiThread(() -> {
-            if (!requestArmed) return;
-            requestArmed = false;
+            if (SystemClock.elapsedRealtime() > requestArmedUntil) return;
+            requestArmedUntil = 0L;
             if (payload.length() > 50000) {
                 report(false, "حجم متن صفحه برای ترجمه بیش از حد است.");
                 return;
@@ -219,7 +220,7 @@ public final class PageTranslationBridge {
 
     public void cancelPendingTranslation() {
         generation++;
-        requestArmed = false;
+        requestArmedUntil = 0L;
     }
 
     public void close() {
