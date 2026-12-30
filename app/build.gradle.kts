@@ -17,9 +17,14 @@ val hasPersistentReleaseKey = releaseKeystorePath != null
 
 android {
     namespace = "dev.lightwrap.client"
-    // AndroidX Core 1.19.1 declares minCompileSdk 37.
+    // API 37 is published by the SDK Manager as android-37.0 (minor API 0).
+    // Use the explicit minor API DSL so AGP resolves the installed platform directory correctly.
     // Keep targetSdk independent so API 37 runtime behavior is not opted into implicitly.
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 0
+        }
+    }
 
     defaultConfig {
         applicationId = appId
