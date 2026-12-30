@@ -640,6 +640,12 @@ public final class MainActivity extends Activity {
                 language.setError("کد زبان پشتیبانی نمی‌شود؛ نمونه: fa، en، de");
                 return;
             }
+            if (pageTranslated && webView != null) {
+                webView.evaluateJavascript(
+                        "if(window.__nativeUndoTranslation){window.__nativeUndoTranslation();}",
+                        null
+                );
+            }
             preferences.edit().putString("translation_target", code).apply();
             if (translationBridge != null) translationBridge.setTargetLanguage(code);
             pageTranslated = false;
