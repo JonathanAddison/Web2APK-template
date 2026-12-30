@@ -156,7 +156,7 @@ def save_launcher_resources(source: Image.Image, res_dir: str) -> None:
         legacy = ImageOps.fit(source, (size, size), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
         legacy.save(os.path.join(folder, "ic_launcher.png"), format="PNG", optimize=True)
         legacy.save(os.path.join(folder, "ic_launcher_round.png"), format="PNG", optimize=True)
-        foreground.resize((size * 9 // 1, size * 9 // 1), Image.Resampling.LANCZOS).save(
+        foreground.resize((size * 9 // 4, size * 9 // 4), Image.Resampling.LANCZOS).save(
             os.path.join(folder, "ic_launcher_foreground.png"), format="PNG", optimize=True
         )
 
