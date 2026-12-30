@@ -17,7 +17,9 @@ val hasPersistentReleaseKey = releaseKeystorePath != null
 
 android {
     namespace = "dev.lightwrap.client"
-    compileSdk = 36
+    // AndroidX Core 1.19.1 declares minCompileSdk 37.
+    // Keep targetSdk independent so API 37 runtime behavior is not opted into implicitly.
+    compileSdk = 37
 
     defaultConfig {
         applicationId = appId
