@@ -176,7 +176,7 @@ public final class ProxyDiscovery implements AutoCloseable {
                 for (Candidate candidate : candidates) {
                     if (cancelled.get()) break;
                     emit(callback, new Event(Event.TEST_START,
-                            "در حال آزمایش " + candidate.host + ":" + candidate.port
+                            "در صف آزمایش " + candidate.host + ":" + candidate.port
                                     + " · " + candidate.sourceName,
                             tested, passed, failed, total, null));
                     completion.submit(() -> verify(candidate));
