@@ -162,6 +162,7 @@ public final class MainActivity extends Activity {
         configureWebView();
 
         applyProxySettings(false, () -> {
+            if (isFinishing() || isDestroyed()) return;
             if (savedInstanceState != null && webView.restoreState(savedInstanceState) != null) {
                 // Restored WebView history/state.
             } else {
@@ -576,8 +577,10 @@ public final class MainActivity extends Activity {
     private void applyProxySettings(boolean reload, Runnable afterApplied) {
         boolean enabled = preferences.getBoolean("proxy_enabled", false);
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-            if (enabled) showToast("نسخه WebView دستگاه از تنظیم پروکسی پشتیبانی نمی‌کند.");
-            if (afterApplied != null) afterApplied.run();
+            if (enabled && !isFinishing() && !isDestroyed()) {
+                showToast("نسخه WebView دستگاه از تنظیم پروکسی پشتیبانی نمی‌کند.");
+            }
+            if (afterApplied != null && !isFinishing() && !isDestroyed()) afterApplied.run();
             return;
         }
 
@@ -597,20 +600,24 @@ public final class MainActivity extends Activity {
                     if (!normalized.isEmpty()) builder.addBypassRule(normalized);
                 }
                 controller.setProxyOverride(builder.build(), ContextCompat.getMainExecutor(this), () -> {
+                    if (isFinishing() || isDestroyed()) return;
                     if (reload && webView != null) webView.reload();
                     if (afterApplied != null) afterApplied.run();
                     if (reload) showToast("پروکسی فعال شد.");
                 });
             } else {
                 controller.clearProxyOverride(ContextCompat.getMainExecutor(this), () -> {
+                    if (isFinishing() || isDestroyed()) return;
                     if (reload && webView != null) webView.reload();
                     if (afterApplied != null) afterApplied.run();
-                    if (reload) showToast("اتصال مستقیم فعال شد.");
+                    if (reload) showToast("پروکسی اختصاصی غیرفعال شد.");
                 });
             }
         } catch (RuntimeException error) {
-            showToast("اعمال تنظیم پروکسی ناموفق بود.");
-            if (afterApplied != null) afterApplied.run();
+            if (!isFinishing() && !isDestroyed()) {
+                showToast("اعمال تنظیم پروکسی ناموفق بود.");
+                if (afterApplied != null) afterApplied.run();
+            }
         }
     }
 
