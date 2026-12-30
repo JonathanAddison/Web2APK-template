@@ -207,6 +207,10 @@ public final class PageTranslationBridge {
         }
     }
 
+    public void cancelPendingTranslation() {
+        generation++;
+    }
+
     public void close() {
         generation++;
         closeTranslator();
