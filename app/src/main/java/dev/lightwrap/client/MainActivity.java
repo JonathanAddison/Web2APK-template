@@ -9,6 +9,7 @@ import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Bitmap;
 import android.net.Uri;
@@ -18,6 +19,7 @@ import android.os.Environment;
 import android.os.Message;
 import android.provider.MediaStore;
 import android.text.TextUtils;
+import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -34,6 +36,11 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.ProgressBar;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.core.content.ContextCompat;
@@ -41,6 +48,9 @@ import androidx.core.content.FileProvider;
 import androidx.core.view.WindowCompat;
 import androidx.webkit.WebSettingsCompat;
 import androidx.webkit.WebViewFeature;
+import androidx.webkit.ProxyConfig;
+import androidx.webkit.ProxyController;
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
 
 import java.io.File;
 import java.io.IOException;
@@ -57,6 +67,11 @@ public final class MainActivity extends Activity {
     private FrameLayout root;
     private WebView webView;
     private ProgressBar progressBar;
+    private SwipeRefreshLayout swipeRefreshLayout;
+    private Button translateButton;
+    private SharedPreferences preferences;
+    private PageTranslationBridge translationBridge;
+    private boolean pageTranslated;
 
     private ValueCallback<Uri[]> filePathCallback;
     private Uri cameraOutputUri;
@@ -79,14 +94,54 @@ public final class MainActivity extends Activity {
         window.setNavigationBarColor(Color.BLACK);
         window.getDecorView().setSystemUiVisibility(0);
 
+        preferences = getSharedPreferences("web2apk_settings", MODE_PRIVATE);
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
 
-        webView = new WebView(this);
-        webView.setBackgroundColor(Color.BLACK);
-        root.addView(webView, new FrameLayout.LayoutParams(
+        LinearLayout pageLayout = new LinearLayout(this);
+        pageLayout.setOrientation(LinearLayout.VERTICAL);
+        root.addView(pageLayout, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+
+        LinearLayout toolbar = new LinearLayout(this);
+        toolbar.setOrientation(LinearLayout.HORIZONTAL);
+        toolbar.setGravity(Gravity.CENTER_VERTICAL);
+        toolbar.setBackgroundColor(Color.rgb(20, 20, 20));
+        Button refreshButton = createToolbarButton("⟳");
+        refreshButton.setOnClickListener(v -> {
+            if (webView != null) webView.reload();
+        });
+        translateButton = createToolbarButton("ترجمه");
+        translateButton.setOnClickListener(v -> togglePageTranslation());
+        Button settingsButton = createToolbarButton("⚙");
+        settingsButton.setOnClickListener(v -> showSettingsDialog());
+        toolbar.addView(refreshButton, new LinearLayout.LayoutParams(0, dp(44), 1f));
+        toolbar.addView(translateButton, new LinearLayout.LayoutParams(0, dp(44), 2f));
+        toolbar.addView(settingsButton, new LinearLayout.LayoutParams(0, dp(44), 1f));
+        pageLayout.addView(toolbar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44)
+        ));
+
+        swipeRefreshLayout = new SwipeRefreshLayout(this);
+        swipeRefreshLayout.setColorSchemeColors(Color.rgb(128, 203, 196));
+        swipeRefreshLayout.setOnChildScrollUpCallback((parent, child) ->
+                webView != null && webView.canScrollVertically(-1)
+        );
+        swipeRefreshLayout.setOnRefreshListener(() -> {
+            if (webView != null) webView.reload();
+            else swipeRefreshLayout.setRefreshing(false);
+        });
+
+        webView = new WebView(this);
+        webView.setBackgroundColor(Color.BLACK);
+        swipeRefreshLayout.addView(webView, new SwipeRefreshLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+        pageLayout.addView(swipeRefreshLayout, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
         ));
 
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
@@ -102,13 +157,38 @@ public final class MainActivity extends Activity {
         root.addView(progressBar, progressParams);
         setContentView(root);
 
+        attachTranslationBridge();
         configureWebView();
 
-        if (savedInstanceState != null && webView.restoreState(savedInstanceState) != null) {
-            // Restored WebView history/state.
-        } else {
-            webView.loadUrl(startUrl);
-        }
+        applyProxySettings(false, () -> {
+            if (savedInstanceState != null && webView.restoreState(savedInstanceState) != null) {
+                // Restored WebView history/state.
+            } else {
+                webView.loadUrl(startUrl);
+            }
+        });
+    }
+
+    private Button createToolbarButton(String label) {
+        Button button = new Button(this);
+        button.setText(label);
+        button.setAllCaps(false);
+        button.setTextColor(Color.rgb(128, 203, 196));
+        button.setBackgroundColor(Color.TRANSPARENT);
+        return button;
+    }
+
+    private void attachTranslationBridge() {
+        if (translationBridge != null) translationBridge.close();
+        String target = preferences.getString("translation_target", "fa");
+        translationBridge = new PageTranslationBridge(this, webView, target,
+                (success, message) -> {
+                    pageTranslated = success;
+                    if (translateButton != null) {
+                        translateButton.setText(pageTranslated ? "بازگردانی" : "ترجمه");
+                    }
+                });
+        webView.addJavascriptInterface(translationBridge, "NativePageTranslator");
     }
 
     private int dp(float value) {
@@ -136,7 +216,8 @@ public final class MainActivity extends Activity {
         settings.setLoadsImagesAutomatically(true);
         settings.setJavaScriptCanOpenWindowsAutomatically(true);
         settings.setSupportMultipleWindows(true);
-        settings.setMediaPlaybackRequiresUserGesture(true);
+        // Allow user-initiated and inline autoplay previews used by modern video sites.
+        settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(true);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
@@ -177,6 +258,8 @@ public final class MainActivity extends Activity {
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 progressBar.setVisibility(View.VISIBLE);
                 progressBar.setProgress(5);
+                pageTranslated = false;
+                if (translateButton != null) translateButton.setText("ترجمه");
                 super.onPageStarted(view, url, favicon);
             }
 
@@ -185,6 +268,7 @@ public final class MainActivity extends Activity {
                 CookieManager.getInstance().flush();
                 progressBar.setProgress(100);
                 progressBar.setVisibility(View.GONE);
+                if (swipeRefreshLayout != null) swipeRefreshLayout.setRefreshing(false);
                 super.onPageFinished(view, url);
             }
 
@@ -216,10 +300,11 @@ public final class MainActivity extends Activity {
 
                 webView = new WebView(MainActivity.this);
                 webView.setBackgroundColor(Color.BLACK);
-                root.addView(webView, 0, new FrameLayout.LayoutParams(
+                swipeRefreshLayout.addView(webView, 0, new SwipeRefreshLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
                 ));
+                attachTranslationBridge();
                 configureWebView();
                 webView.loadUrl(TextUtils.isEmpty(restoreUrl) ? startUrl : restoreUrl);
                 showToast("موتور صفحه دوباره راه‌اندازی شد.");
@@ -329,6 +414,8 @@ public final class MainActivity extends Activity {
         popup.setVisibility(View.INVISIBLE);
         popup.getSettings().setJavaScriptEnabled(true);
         popup.getSettings().setDomStorageEnabled(true);
+        popup.getSettings().setMediaPlaybackRequiresUserGesture(false);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(popup, true);
         root.addView(popup, new FrameLayout.LayoutParams(1, 1));
 
         final boolean[] forwarded = {false};
@@ -364,6 +451,181 @@ public final class MainActivity extends Activity {
         transport.setWebView(popup);
         resultMsg.sendToTarget();
         return true;
+    }
+
+    private void togglePageTranslation() {
+        if (webView == null) return;
+        if (pageTranslated) {
+            webView.evaluateJavascript(
+                    "if(window.__nativeUndoTranslation){window.__nativeUndoTranslation();}",
+                    value -> {
+                        pageTranslated = false;
+                        translateButton.setText("ترجمه");
+                    }
+            );
+            return;
+        }
+        String script = "(function(){"
+                + "if(!document.body||!window.NativePageTranslator)return;"
+                + "var nodes=[],texts=[],total=0;"
+                + "var skip='script,style,noscript,textarea,input,select,option,code,pre,svg,[contenteditable=\"true\"],[aria-hidden=\"true\"]';"
+                + "var walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);"
+                + "var n;while((n=walker.nextNode())&&nodes.length<250&&total<18000){"
+                + "var p=n.parentElement,t=n.nodeValue||'';"
+                + "if(!p||!t.trim()||t.trim().length<2||t.length>1200||p.closest(skip))continue;"
+                + "nodes.push(n);texts.push(t);total+=t.length;}"
+                + "if(!nodes.length){NativePageTranslator.translatePage('[]');return;}"
+                + "window.__nativeTranslateNodes=nodes;"
+                + "window.__nativeOriginalTexts=nodes.map(function(x){return x.nodeValue;});"
+                + "window.__nativeApplyTranslations=function(json){try{var a=JSON.parse(json);"
+                + "for(var i=0;i<nodes.length&&i<a.length;i++){if(nodes[i].isConnected)nodes[i].nodeValue=a[i];}}catch(e){}};"
+                + "window.__nativeUndoTranslation=function(){for(var i=0;i<nodes.length&&i<window.__nativeOriginalTexts.length;i++)"
+                + "{if(nodes[i].isConnected)nodes[i].nodeValue=window.__nativeOriginalTexts[i];}};"
+                + "NativePageTranslator.translatePage(JSON.stringify(texts));"
+                + "})();";
+        webView.evaluateJavascript(script, null);
+    }
+
+    private void showSettingsDialog() {
+        new AlertDialog.Builder(this)
+                .setTitle("تنظیمات")
+                .setItems(new String[]{"پروکسی", "زبان ترجمه"}, (dialog, which) -> {
+                    if (which == 0) showProxyDialog();
+                    else showTranslationLanguageDialog();
+                })
+                .setNegativeButton("بستن", null)
+                .show();
+    }
+
+    private void showProxyDialog() {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        int padding = dp(18);
+        form.setPadding(padding, dp(8), padding, 0);
+
+        CheckBox enabled = new CheckBox(this);
+        enabled.setText("فعال‌سازی پروکسی برای WebView");
+        enabled.setTextColor(Color.WHITE);
+        enabled.setChecked(preferences.getBoolean("proxy_enabled", false));
+        form.addView(enabled);
+
+        EditText endpoint = new EditText(this);
+        endpoint.setSingleLine(true);
+        endpoint.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        endpoint.setHint("http://proxy.example:8080");
+        endpoint.setText(preferences.getString("proxy_endpoint", ""));
+        form.addView(endpoint);
+
+        EditText bypass = new EditText(this);
+        bypass.setSingleLine(false);
+        bypass.setMinLines(1);
+        bypass.setHint("دامنه‌های مستقیم، جداشده با کاما (اختیاری)");
+        bypass.setText(preferences.getString("proxy_bypass", "localhost,127.0.0.1"));
+        form.addView(bypass);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("پروکسی داخلی WebView")
+                .setView(form)
+                .setNegativeButton("انصراف", null)
+                .setPositiveButton("ذخیره", null)
+                .create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            boolean useProxy = enabled.isChecked();
+            String value = endpoint.getText().toString().trim();
+            if (useProxy && !isValidProxyEndpoint(value)) {
+                endpoint.setError("آدرس باید مانند http://host:port یا https://host:port باشد");
+                return;
+            }
+            preferences.edit()
+                    .putBoolean("proxy_enabled", useProxy)
+                    .putString("proxy_endpoint", value)
+                    .putString("proxy_bypass", bypass.getText().toString().trim())
+                    .apply();
+            dialog.dismiss();
+            applyProxySettings(true, null);
+        }));
+        dialog.show();
+    }
+
+    private boolean isValidProxyEndpoint(String value) {
+        try {
+            Uri uri = Uri.parse(value);
+            String scheme = uri.getScheme();
+            int port = uri.getPort();
+            return ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
+                    && !TextUtils.isEmpty(uri.getHost())
+                    && TextUtils.isEmpty(uri.getUserInfo())
+                    && (port == -1 || (port >= 1 && port <= 65535));
+        } catch (RuntimeException error) {
+            return false;
+        }
+    }
+
+    private void applyProxySettings(boolean reload, Runnable afterApplied) {
+        boolean enabled = preferences.getBoolean("proxy_enabled", false);
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            if (enabled) showToast("نسخه WebView دستگاه از تنظیم پروکسی پشتیبانی نمی‌کند.");
+            if (afterApplied != null) afterApplied.run();
+            return;
+        }
+
+        try {
+            ProxyController controller = ProxyController.getInstance();
+            if (enabled) {
+                String endpoint = preferences.getString("proxy_endpoint", "");
+                if (!isValidProxyEndpoint(endpoint)) {
+                    showToast("تنظیمات پروکسی معتبر نیست.");
+                    if (afterApplied != null) afterApplied.run();
+                    return;
+                }
+                ProxyConfig.Builder builder = new ProxyConfig.Builder().addProxyRule(endpoint);
+                String bypass = preferences.getString("proxy_bypass", "");
+                for (String rule : bypass.split("[,\\s]+")) {
+                    String normalized = rule.trim();
+                    if (!normalized.isEmpty()) builder.addBypassRule(normalized);
+                }
+                controller.setProxyOverride(builder.build(), ContextCompat.getMainExecutor(this), () -> {
+                    if (reload && webView != null) webView.reload();
+                    if (afterApplied != null) afterApplied.run();
+                    if (reload) showToast("پروکسی فعال شد.");
+                });
+            } else {
+                controller.clearProxyOverride(ContextCompat.getMainExecutor(this), () -> {
+                    if (reload && webView != null) webView.reload();
+                    if (afterApplied != null) afterApplied.run();
+                    if (reload) showToast("اتصال مستقیم فعال شد.");
+                });
+            }
+        } catch (RuntimeException error) {
+            showToast("اعمال تنظیم پروکسی ناموفق بود.");
+            if (afterApplied != null) afterApplied.run();
+        }
+    }
+
+    private void showTranslationLanguageDialog() {
+        EditText language = new EditText(this);
+        language.setSingleLine(true);
+        language.setInputType(InputType.TYPE_CLASS_TEXT);
+        language.setHint("کد زبان مانند fa، en، de");
+        language.setText(preferences.getString("translation_target", "fa"));
+        new AlertDialog.Builder(this)
+                .setTitle("زبان مقصد ترجمه")
+                .setMessage("کد زبان مقصد را وارد کن. زبان مبدأ هر صفحه خودکار تشخیص داده می‌شود.")
+                .setView(language)
+                .setNegativeButton("انصراف", null)
+                .setPositiveButton("ذخیره", (dialog, which) -> {
+                    String code = language.getText().toString().trim().toLowerCase(Locale.ROOT);
+                    if (!PageTranslationBridge.isSupportedLanguage(code)) {
+                        showToast("این زبان در مدل ترجمه پشتیبانی نمی‌شود.");
+                        return;
+                    }
+                    preferences.edit().putString("translation_target", code).apply();
+                    if (translationBridge != null) translationBridge.setTargetLanguage(code);
+                    pageTranslated = false;
+                    translateButton.setText("ترجمه");
+                    showToast("زبان مقصد ذخیره شد.");
+                })
+                .show();
     }
 
     private void launchFileChooser(WebChromeClient.FileChooserParams params) throws IOException {
@@ -697,6 +959,10 @@ public final class MainActivity extends Activity {
         if (pendingPermissionDialog != null) {
             pendingPermissionDialog.dismiss();
             pendingPermissionDialog = null;
+        }
+        if (translationBridge != null) {
+            translationBridge.close();
+            translationBridge = null;
         }
         if (webView != null) {
             webView.stopLoading();
