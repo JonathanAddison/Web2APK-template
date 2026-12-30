@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DownloadManager;
+import android.app.Dialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Context;
@@ -11,6 +12,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.SharedPreferences;
 import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
 import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Build;
@@ -42,6 +44,9 @@ import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.Toast;
+import android.widget.TextView;
+import android.widget.ScrollView;
+import android.widget.Switch;
 
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
@@ -503,12 +508,428 @@ public final class MainActivity extends Activity {
     private void showSettingsDialog() {
         new AlertDialog.Builder(this)
                 .setTitle("تنظیمات")
-                .setItems(new String[]{"پروکسی", "زبان ترجمه"}, (dialog, which) -> {
-                    if (which == 0) showProxyDialog();
+                .setItems(new String[]{"مدیریت پراکسی و منابع", "تنظیم دستی پراکسی", "زبان ترجمه"}, (dialog, which) -> {
+                    if (which == 0) showProxyManagerDialog();
+                    else if (which == 1) showProxyDialog();
                     else showTranslationLanguageDialog();
                 })
                 .setNegativeButton("بستن", null)
                 .show();
+    }
+
+    private void showProxyManagerDialog() {
+        final List<ProxySourceStore.Source> sources = ProxySourceStore.load(preferences);
+        final Dialog manager = new Dialog(this);
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(LinearLayout.VERTICAL);
+        shell.setPadding(dp(18), dp(14), dp(18), dp(14));
+        shell.setBackground(proxyDrawable(Color.rgb(10, 17, 22), dp(24)));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout titleBox = new LinearLayout(this);
+        titleBox.setOrientation(LinearLayout.VERTICAL);
+        TextView title = proxyText("PROXY CONTROL", 18, Color.WHITE, true);
+        TextView subtitle = proxyText("منابع، آزمایش زنده و اتصال WebView", 12, Color.rgb(153, 174, 181), false);
+        titleBox.addView(title);
+        titleBox.addView(subtitle);
+        header.addView(titleBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button close = proxyButton("✕");
+        close.setOnClickListener(v -> manager.dismiss());
+        header.addView(close, new LinearLayout.LayoutParams(dp(44), dp(42)));
+        shell.addView(header);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(0, dp(12), 0, dp(12));
+        scroll.addView(content);
+        shell.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout sourceCard = proxyCard();
+        LinearLayout sourceHeader = new LinearLayout(this);
+        sourceHeader.setGravity(Gravity.CENTER_VERTICAL);
+        TextView sourceTitle = proxyText("منابع فهرست", 16, Color.WHITE, true);
+        sourceHeader.addView(sourceTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button addSource = proxyButton("+ افزودن");
+        sourceHeader.addView(addSource);
+        sourceCard.addView(sourceHeader);
+        TextView sourceHint = proxyText("منابع فعال در اسکن بعدی خوانده می‌شوند. URL باید HTTPS باشد.", 12,
+                Color.rgb(145, 165, 174), false);
+        sourceCard.addView(sourceHint);
+        LinearLayout sourceRows = new LinearLayout(this);
+        sourceRows.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams sourceRowsParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sourceRowsParams.topMargin = dp(8);
+        sourceCard.addView(sourceRows, sourceRowsParams);
+        content.addView(sourceCard);
+
+        LinearLayout liveCard = proxyCard();
+        TextView liveTitle = proxyText("آزمایش زنده", 16, Color.WHITE, true);
+        TextView liveStatus = proxyText("آماده · هنوز اسکن شروع نشده", 13, Color.rgb(128, 203, 196), true);
+        TextView liveStats = proxyText("0 تست‌شده   ·   0 فعال   ·   0 ناموفق", 12, Color.rgb(170, 190, 197), false);
+        ProgressBar liveProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        liveProgress.setMax(100);
+        liveProgress.setProgress(0);
+        liveProgress.setProgressTintList(android.content.res.ColorStateList.valueOf(Color.rgb(80, 220, 190)));
+        liveProgress.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(Color.rgb(39, 57, 64)));
+        TextView liveLog = proxyText("گزارش رویدادهای اسکن اینجا نمایش داده می‌شود.", 11,
+                Color.rgb(180, 198, 204), false);
+        liveLog.setGravity(Gravity.TOP | Gravity.START);
+        liveLog.setMaxLines(9);
+        liveLog.setMinLines(5);
+        liveLog.setBackground(proxyDrawable(Color.rgb(5, 11, 15), dp(12)));
+        liveLog.setPadding(dp(12), dp(10), dp(12), dp(10));
+        liveCard.addView(liveTitle);
+        liveCard.addView(liveStatus);
+        LinearLayout.LayoutParams statsParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        statsParams.topMargin = dp(6);
+        liveCard.addView(liveStats, statsParams);
+        LinearLayout.LayoutParams progressParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(6));
+        progressParams.topMargin = dp(10);
+        liveCard.addView(liveProgress, progressParams);
+        LinearLayout.LayoutParams logParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        logParams.topMargin = dp(10);
+        liveCard.addView(liveLog, logParams);
+        LinearLayout.LayoutParams liveCardParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        liveCardParams.topMargin = dp(12);
+        content.addView(liveCard, liveCardParams);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        Button scanButton = proxyButton("▶  شروع اسکن");
+        actions.addView(scanButton, new LinearLayout.LayoutParams(0, dp(48), 1f));
+        Button resetSources = proxyButton("بازنشانی منابع");
+        LinearLayout.LayoutParams resetParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
+        resetParams.leftMargin = dp(8);
+        actions.addView(resetSources, resetParams);
+        LinearLayout.LayoutParams actionsParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        actionsParams.topMargin = dp(12);
+        content.addView(actions, actionsParams);
+
+        LinearLayout resultsCard = proxyCard();
+        TextView resultsTitle = proxyText("پراکسی‌های تأییدشده", 16, Color.WHITE, true);
+        TextView resultsHint = proxyText("فقط مواردی نمایش داده می‌شوند که درخواست HTTPS واقعی را با موفقیت عبور داده‌اند.",
+                12, Color.rgb(145, 165, 174), false);
+        LinearLayout resultRows = new LinearLayout(this);
+        resultRows.setOrientation(LinearLayout.VERTICAL);
+        resultsCard.addView(resultsTitle);
+        resultsCard.addView(resultsHint);
+        resultsCard.addView(resultRows);
+        LinearLayout.LayoutParams resultsParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        resultsParams.topMargin = dp(12);
+        content.addView(resultsCard, resultsParams);
+
+        Switch enabledSwitch = new Switch(this);
+        enabledSwitch.setText("فعال‌سازی پراکسی انتخاب‌شده برای WebView");
+        enabledSwitch.setTextColor(Color.WHITE);
+        enabledSwitch.setChecked(preferences.getBoolean("proxy_enabled", false));
+        LinearLayout connectionCard = proxyCard();
+        TextView selectedLabel = proxyText("اتصال فعلی: "
+                + preferences.getString("proxy_endpoint", "بدون پراکسی"), 12,
+                Color.rgb(170, 190, 197), false);
+        connectionCard.addView(enabledSwitch);
+        connectionCard.addView(selectedLabel);
+        LinearLayout.LayoutParams connectionParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        connectionParams.topMargin = dp(12);
+        content.addView(connectionCard, connectionParams);
+
+        manager.setContentView(shell);
+        manager.setOnDismissListener(dialog -> {
+            if (proxyDiscovery != null) {
+                proxyDiscovery.close();
+                proxyDiscovery = null;
+            }
+        });
+        manager.show();
+        if (manager.getWindow() != null) {
+            manager.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+            manager.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        }
+
+        Runnable[] refreshSources = new Runnable[1];
+        refreshSources[0] = () -> {
+            sourceRows.removeAllViews();
+            for (int i = 0; i < sources.size(); i++) {
+                final int index = i;
+                ProxySourceStore.Source source = sources.get(i);
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.VERTICAL);
+                row.setPadding(dp(10), dp(10), dp(10), dp(10));
+                row.setBackground(proxyDrawable(Color.rgb(17, 29, 36), dp(14)));
+                LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rowParams.topMargin = dp(6);
+                sourceRows.addView(row, rowParams);
+
+                LinearLayout rowTop = new LinearLayout(this);
+                rowTop.setGravity(Gravity.CENTER_VERTICAL);
+                TextView name = proxyText(source.name, 13, Color.WHITE, true);
+                rowTop.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                Switch active = new Switch(this);
+                active.setChecked(source.enabled);
+                active.setOnCheckedChangeListener((button, checked) -> {
+                    sources.set(index, source.withEnabled(checked));
+                    ProxySourceStore.save(preferences, sources);
+                });
+                rowTop.addView(active);
+                row.addView(rowTop);
+                TextView url = proxyText(source.url, 10, Color.rgb(145, 165, 174), false);
+                url.setTextIsSelectable(true);
+                row.addView(url);
+                LinearLayout rowActions = new LinearLayout(this);
+                rowActions.setGravity(Gravity.END);
+                Button edit = proxyButton("ویرایش");
+                edit.setOnClickListener(v -> showProxySourceEditor(source, (nameValue, urlValue) -> {
+                    sources.set(index, source.withValues(nameValue, urlValue));
+                    ProxySourceStore.save(preferences, sources);
+                    refreshSources[0].run();
+                }));
+                Button remove = proxyButton("حذف");
+                remove.setOnClickListener(v -> new AlertDialog.Builder(this)
+                        .setTitle("حذف منبع")
+                        .setMessage("منبع «" + source.name + "» از فهرست حذف شود؟")
+                        .setNegativeButton("لغو", null)
+                        .setPositiveButton("حذف", (d, w) -> {
+                            sources.remove(index);
+                            ProxySourceStore.save(preferences, sources);
+                            refreshSources[0].run();
+                        }).show());
+                rowActions.addView(edit);
+                rowActions.addView(remove);
+                row.addView(rowActions);
+            }
+            if (sources.isEmpty()) {
+                TextView empty = proxyText("منبعی ثبت نشده است؛ یک URL اضافه کن یا منابع پیش‌فرض را بازگردان.",
+                        12, Color.rgb(145, 165, 174), false);
+                sourceRows.addView(empty);
+            }
+        };
+        refreshSources[0].run();
+
+        addSource.setOnClickListener(v -> showProxySourceEditor(null, (nameValue, urlValue) -> {
+            sources.add(ProxySourceStore.create(nameValue, urlValue));
+            ProxySourceStore.save(preferences, sources);
+            refreshSources[0].run();
+        }));
+        resetSources.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle("بازنشانی منابع")
+                .setMessage("فهرست فعلی با سه منبع پیش‌فرض جایگزین شود؟")
+                .setNegativeButton("انصراف", null)
+                .setPositiveButton("بازنشانی", (d, w) -> {
+                    sources.clear();
+                    sources.addAll(ProxySourceStore.defaults());
+                    ProxySourceStore.save(preferences, sources);
+                    refreshSources[0].run();
+                }).show());
+
+        enabledSwitch.setOnCheckedChangeListener((button, checked) -> {
+            preferences.edit().putBoolean("proxy_enabled", checked).apply();
+            applyProxySettings(true, null);
+        });
+
+        final ArrayList<String> logLines = new ArrayList<>();
+        final ArrayList<ProxyDiscovery.ProxyEntry> discovered = new ArrayList<>();
+        final boolean[] scanning = {false};
+        scanButton.setOnClickListener(v -> {
+            if (scanning[0]) {
+                if (proxyDiscovery != null) proxyDiscovery.close();
+                proxyDiscovery = null;
+                scanning[0] = false;
+                scanButton.setText("▶  شروع اسکن");
+                liveStatus.setText("اسکن لغو شد.");
+                return;
+            }
+            ArrayList<ProxySourceStore.Source> activeSources = new ArrayList<>();
+            for (ProxySourceStore.Source source : sources) if (source.enabled) activeSources.add(source);
+            if (activeSources.isEmpty()) {
+                liveStatus.setText("ابتدا حداقل یک منبع را فعال کن.");
+                return;
+            }
+            discovered.clear();
+            resultRows.removeAllViews();
+            logLines.clear();
+            liveLog.setText("");
+            liveProgress.setProgress(0);
+            liveProgress.setMax(100);
+            liveStatus.setText("در حال دریافت فهرست منابع…");
+            liveStats.setText("0 تست‌شده   ·   0 فعال   ·   0 ناموفق");
+            scanning[0] = true;
+            scanButton.setText("■  لغو اسکن");
+            if (proxyDiscovery != null) proxyDiscovery.close();
+            proxyDiscovery = new ProxyDiscovery();
+            ProxyDiscovery activeDiscovery = proxyDiscovery;
+            activeDiscovery.start(activeSources, new ProxyDiscovery.Callback() {
+                @Override
+                public void onEvent(ProxyDiscovery.Event event) {
+                    if (!manager.isShowing() || activeDiscovery != proxyDiscovery) return;
+                    if (event.total > 0) {
+                        liveProgress.setMax(event.total);
+                        liveProgress.setProgress(Math.min(event.tested, event.total));
+                    }
+                    liveStats.setText(event.tested + " تست‌شده   ·   "
+                            + event.passed + " فعال   ·   " + event.failed + " ناموفق");
+                    liveStatus.setText(event.message);
+                    logLines.add(event.message);
+                    while (logLines.size() > 35) logLines.remove(0);
+                    StringBuilder output = new StringBuilder();
+                    for (String line : logLines) output.append("› ").append(line).append('\n');
+                    liveLog.setText(output.toString());
+                    if (event.result != null) {
+                        discovered.add(event.result);
+                        addProxyResultRow(resultRows, event.result, selectedLabel, enabledSwitch, manager);
+                    }
+                }
+
+                @Override
+                public void onComplete(List<ProxyDiscovery.ProxyEntry> working, String error) {
+                    if (!manager.isShowing() || activeDiscovery != proxyDiscovery) return;
+                    scanning[0] = false;
+                    scanButton.setText("↻  اسکن دوباره");
+                    proxyDiscovery = null;
+                    activeDiscovery.close();
+                    if (working == null || working.isEmpty()) {
+                        liveStatus.setText(TextUtils.isEmpty(error)
+                                ? "پراکسی فعالی پیدا نشد." : "اسکن تمام شد: " + error);
+                    } else {
+                        liveStatus.setText("اسکن تمام شد · " + working.size() + " پراکسی فعال پیدا شد.");
+                    }
+                }
+            });
+        });
+    }
+
+    private void addProxyResultRow(LinearLayout parent, ProxyDiscovery.ProxyEntry entry,
+                                   TextView selectedLabel, Switch enabledSwitch, Dialog manager) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(dp(10), dp(10), dp(10), dp(10));
+        row.setBackground(proxyDrawable(Color.rgb(17, 29, 36), dp(14)));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.topMargin = dp(7);
+        parent.addView(row, params);
+
+        LinearLayout top = new LinearLayout(this);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView country = proxyText(TextUtils.isEmpty(entry.country) ? "🌐 کشور نامشخص" : "🌐 " + entry.country
+                + (TextUtils.isEmpty(entry.countryCode) ? "" : " · " + entry.countryCode),
+                14, Color.WHITE, true);
+        top.addView(country, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView latency = proxyText(entry.verifiedLatencyMs + " ms", 12,
+                entry.verifiedLatencyMs < 1200 ? Color.rgb(80, 220, 170) : Color.rgb(255, 195, 95), true);
+        top.addView(latency);
+        row.addView(top);
+        row.addView(proxyText(entry.ip + ":" + entry.port + "   ·   Exit: " + entry.exitIp,
+                11, Color.rgb(155, 178, 185), false));
+        row.addView(proxyText("منبع: " + entry.sourceName, 10, Color.rgb(125, 149, 157), false));
+        Button use = proxyButton("استفاده از این پراکسی");
+        use.setOnClickListener(v -> {
+            preferences.edit()
+                    .putBoolean("proxy_enabled", true)
+                    .putString("proxy_endpoint", entry.endpoint())
+                    .putString("proxy_selected_country", entry.country)
+                    .putString("proxy_selected_country_code", entry.countryCode)
+                    .apply();
+            enabledSwitch.setChecked(true);
+            selectedLabel.setText("اتصال فعلی: " + entry.endpoint());
+            applyProxySettings(true, null);
+            manager.dismiss();
+        });
+        row.addView(use);
+    }
+
+    private interface ProxySourceSaveCallback {
+        void onSave(String name, String url);
+    }
+
+    private void showProxySourceEditor(ProxySourceStore.Source source, ProxySourceSaveCallback callback) {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(18), dp(8), dp(18), 0);
+        EditText name = new EditText(this);
+        name.setSingleLine(true);
+        name.setHint("نام منبع");
+        EditText url = new EditText(this);
+        url.setSingleLine(true);
+        url.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        url.setHint("https://example.com/proxies.json");
+        if (source != null) {
+            name.setText(source.name);
+            url.setText(source.url);
+        }
+        form.addView(name);
+        form.addView(url);
+        AlertDialog editor = new AlertDialog.Builder(this)
+                .setTitle(source == null ? "افزودن منبع پراکسی" : "ویرایش منبع")
+                .setView(form)
+                .setNegativeButton("انصراف", null)
+                .setPositiveButton("ذخیره", null)
+                .create();
+        editor.setOnShowListener(ignored -> editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String nameValue = name.getText().toString().trim();
+            String urlValue = url.getText().toString().trim();
+            if (nameValue.isEmpty()) {
+                name.setError("نام منبع الزامی است");
+                return;
+            }
+            if (!ProxySourceStore.isValidSourceUrl(urlValue)) {
+                url.setError("آدرس معتبر HTTPS وارد کن");
+                return;
+            }
+            editor.dismiss();
+            callback.onSave(nameValue, urlValue);
+        }));
+        editor.show();
+    }
+
+    private LinearLayout proxyCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(14), dp(14), dp(14), dp(14));
+        card.setBackground(proxyDrawable(Color.rgb(14, 24, 30), dp(18)));
+        return card;
+    }
+
+    private TextView proxyText(String value, int sizeSp, int color, boolean bold) {
+        TextView text = new TextView(this);
+        text.setText(value);
+        text.setTextSize(sizeSp);
+        text.setTextColor(color);
+        if (bold) text.setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD);
+        text.setPadding(0, dp(3), 0, dp(3));
+        return text;
+    }
+
+    private Button proxyButton(String label) {
+        Button button = new Button(this);
+        button.setText(label);
+        button.setTextSize(12);
+        button.setAllCaps(false);
+        button.setTextColor(Color.rgb(128, 203, 196));
+        button.setBackground(proxyDrawable(Color.rgb(26, 49, 55), dp(12)));
+        button.setPadding(dp(10), 0, dp(10), 0);
+        return button;
+    }
+
+    private GradientDrawable proxyDrawable(int color, int radius) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setColor(color);
+        drawable.setCornerRadius(radius);
+        drawable.setStroke(dp(1), Color.rgb(35, 57, 64));
+        return drawable;
     }
 
     private void showProxyDialog() {
@@ -541,7 +962,7 @@ public final class MainActivity extends Activity {
                 .setTitle("پروکسی داخلی WebView")
                 .setView(form)
                 .setNegativeButton("انصراف", null)
-                .setNeutralButton("یافتن پراکسی‌های فعال", (ignored, which) -> discoverWorkingProxies())
+                .setNeutralButton("مدیریت منابع و تست زنده", (ignored, which) -> showProxyManagerDialog())
                 .setPositiveButton("ذخیره", null)
                 .create();
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
