@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <title>WebView Platform Capability Probe</title>
+  <style>
+    :root { color-scheme: dark; font: 15px/1.5 system-ui, sans-serif; background:#0b1020; color:#e8edf7; }
+    * { box-sizing:border-box; }
+    body { margin:0; padding:24px; max-width:980px; margin-inline:auto; }
+    h1 { font-size:clamp(1.5rem,4vw,2.4rem); margin:0 0 8px; }
+    p { color:#aab5ca; }
+    .summary { display:flex; flex-wrap:wrap; gap:10px; margin:20px 0; }
+    .pill { border:1px solid #33415c; border-radius:999px; padding:6px 12px; }
+    button { border:1px solid #55718f; border-radius:999px; padding:8px 14px; background:#1c2b45; color:#edf4ff; font:inherit; }
+    section { margin:24px 0; }
+    h2 { font-size:1.1rem; border-bottom:1px solid #28344c; padding-bottom:8px; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:10px; }
+    .item { border:1px solid #26334c; background:#111a2e; border-radius:12px; padding:12px; min-width:0; }
+    .name { font-weight:650; }
+    .state { float:right; font-size:.78rem; padding:2px 7px; border-radius:20px; }
+    .yes { color:#9be7c0; background:#153629; }
+    .no { color:#ffc0a8; background:#40251f; }
+    .info { color:#f1d38b; background:#3d3219; }
+    .detail { color:#aab5ca; font-size:.82rem; margin-top:6px; overflow-wrap:anywhere; }
+    code { color:#c6d3ff; overflow-wrap:anywhere; }
+    footer { color:#8290aa; font-size:.82rem; margin-top:32px; }
+  </style>
+</head>
+<body>
+  <h1>WebView platform capability probe</h1>
+  <p>Run this page over HTTPS inside the generated APK. “Present” means the JavaScript API is exposed; it does not guarantee device hardware, permissions, server policy or successful operation.</p>
+  <div class="summary">
+    <span class="pill" id="engine">Engine: detecting…</span>
+    <span class="pill" id="count">Checking capabilities…</span>
+    <button id="share-test" type="button" hidden>Test Android share sheet</button>
+    <span class="pill" id="share-result" hidden></span>
+  </div>
+  <div id="results"></div>
+  <footer>
+    This page does not request camera, microphone, location, Bluetooth or notification permissions, does not register a service worker, and does not start media playback. It only checks API and CSS feature exposure.
+  </footer>
+<script>
+(async () => {
+  'use strict';
+  const results = document.getElementById('results');
+  const ua = navigator.userAgent || 'unknown';
+  const webViewMatch = ua.match(/Chrome\/([\d.]+)/);
+  document.getElementById('engine').textContent = webViewMatch
+    ? `Chromium version token in UA: ${webViewMatch[1]}`
+    : `User agent: ${ua.slice(0, 100)}`;
+
+  const wasmSimdModule = new Uint8Array([
+    0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,
+    10,22,1,20,0,253,12,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,11
+  ]);
+  let wasmSimd = false;
+  try { wasmSimd = typeof WebAssembly !== 'undefined' && WebAssembly.validate(wasmSimdModule); } catch (_) {}
+
+  const has = (object, key) => object != null && key in object;
+  const css = (query) => { try { return !!(window.CSS && CSS.supports(query)); } catch (_) { return false; } };
+  const intersectionObserverCallbackWorks = await new Promise((resolve) => {
+    if (typeof window.IntersectionObserver !== 'function') { resolve(false); return; }
+    const probe = document.createElement('div');
+    probe.setAttribute('aria-hidden', 'true');
+    probe.style.cssText = 'position:fixed;top:0;left:0;width:2px;height:2px;opacity:0;pointer-events:none;';
+    document.body.appendChild(probe);
+    let settled = false;
+    let observer;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (observer) observer.disconnect();
+      probe.remove();
+      resolve(result);
+    };
+    try {
+      observer = new IntersectionObserver((entries) => {
+        finish(entries.some((entry) => entry.target === probe));
+      });
+      observer.observe(probe);
+      setTimeout(() => finish(false), 2000);
+    } catch (_) {
+      finish(false);
+    }
+  });
+  const canvas = document.createElement('canvas');
+  let webgl2 = false, webgl = false;
+  try { webgl2 = !!canvas.getContext('webgl2'); } catch (_) {}
+  try { webgl = !!(canvas.getContext('webgl') || canvas.getContext('experimental-webgl')); } catch (_) {}
+
+  const groups = [
+    { title: 'Viewport, lazy loading and animation', items: [
+      ['IntersectionObserver', has(window, 'IntersectionObserver')],
+      ['IntersectionObserver callback (live test)', intersectionObserverCallbackWorks],
+      ['IntersectionObserver v2 visibility', has(window.IntersectionObserverEntry && window.IntersectionObserverEntry.prototype, 'isVisible')],
+      ['ResizeObserver', has(window, 'ResizeObserver')],
+      ['MutationObserver', has(window, 'MutationObserver')],
+      ['PerformanceObserver', has(window, 'PerformanceObserver')],
+      ['requestAnimationFrame', has(window, 'requestAnimationFrame')],
+      ['requestVideoFrameCallback', has(window.HTMLVideoElement && window.HTMLVideoElement.prototype, 'requestVideoFrameCallback')],
+      ['HTMLMediaElement.canPlayType', has(window.HTMLMediaElement && window.HTMLMediaElement.prototype, 'canPlayType')],
+      ['MediaCapabilities API', has(navigator, 'mediaCapabilities')],
+      ['MediaCapabilities decodingInfo', !!(navigator.mediaCapabilities && navigator.mediaCapabilities.decodingInfo)],
+      ['AudioWorklet', has(window, 'AudioWorklet')],
+      ['Scroll-driven CSS animations', css('animation-timeline: view()')],
+      ['View Transitions API', has(document, 'startViewTransition')],
+      ['Web Animations API', has(window.Element && window.Element.prototype, 'animate')],
+      ['Visual Viewport API', has(window, 'visualViewport')],
+      ['requestIdleCallback', has(window, 'requestIdleCallback')],
+      ['Scheduler.postTask', !!(window.scheduler && scheduler.postTask)],
+      ['Navigation API', has(window, 'navigation')],
+      ['URLPattern', has(window, 'URLPattern')]
+    ]},
+    { title: 'Video, audio and real-time media', items: [
+      ['HTMLVideoElement', has(window, 'HTMLVideoElement')],
+      ['Media Source Extensions (MSE)', has(window, 'MediaSource')],
+      ['Encrypted Media Extensions (EME)', has(navigator, 'requestMediaKeySystemAccess')],
+      ['WebCodecs VideoDecoder', has(window, 'VideoDecoder')],
+      ['WebCodecs AudioDecoder', has(window, 'AudioDecoder')],
+      ['WebRTC RTCPeerConnection', has(window, 'RTCPeerConnection')],
+      ['getUserMedia', !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)],
+      ['MediaRecorder', has(window, 'MediaRecorder')],
+      ['Picture-in-Picture request', has(window.HTMLVideoElement && window.HTMLVideoElement.prototype, 'requestPictureInPicture')],
+      ['Document Picture-in-Picture', has(window, 'documentPictureInPicture')],
+      ['Media Session API', has(navigator, 'mediaSession')],
+      ['Web Audio API', has(window, 'AudioContext')]
+    ]},
+    { title: 'Graphics, compute and advanced JavaScript', items: [
+      ['WebGL', webgl],
+      ['WebGL 2', webgl2],
+      ['WebGPU API exposure', has(navigator, 'gpu')],
+      ['WebAssembly', has(window, 'WebAssembly')],
+      ['WebAssembly SIMD', wasmSimd],
+      ['SharedArrayBuffer', has(window, 'SharedArrayBuffer')],
+      ['Cross-origin isolation', window.crossOriginIsolated === true],
+      ['OffscreenCanvas', has(window, 'OffscreenCanvas')],
+      ['Web Workers', has(window, 'Worker')],
+      ['WebAssembly streaming compile', !!(window.WebAssembly && WebAssembly.compileStreaming)],
+      ['Web Crypto subtle API', !!(window.crypto && crypto.subtle)],
+      ['CompressionStream', has(window, 'CompressionStream')],
+      ['DecompressionStream', has(window, 'DecompressionStream')]
+    ]},
+    { title: 'App storage, caching and networking', items: [
+      ['Service Worker API', !!(navigator.serviceWorker)],
+      ['Cache API', has(window, 'caches')],
+      ['IndexedDB', has(window, 'indexedDB')],
+      ['localStorage', (() => { try { return !!window.localStorage; } catch (_) { return false; } })()],
+      ['BroadcastChannel', has(window, 'BroadcastChannel')],
+      ['WebSocket', has(window, 'WebSocket')],
+      ['WebTransport API', has(window, 'WebTransport')],
+      ['Fetch API', has(window, 'fetch')],
+      ['Streams API', has(window, 'ReadableStream')],
+      ['sendBeacon', has(navigator, 'sendBeacon')],
+      ['StorageManager API', has(navigator, 'storage')],
+      ['Origin Private File System', !!(navigator.storage && navigator.storage.getDirectory)],
+      ['Web Locks API', has(navigator, 'locks')],
+      ['Background Sync registration', has(window.ServiceWorkerRegistration && window.ServiceWorkerRegistration.prototype, 'sync')]
+    ]},
+    { title: 'Modern CSS and HTML', items: [
+      ['CSS Grid', css('display: grid')],
+      ['Flexbox', css('display: flex')],
+      ['Container queries', css('container-type: inline-size')],
+      [':has() selector', css('selector(:has(*))')],
+      ['CSS subgrid', css('grid-template-columns: subgrid')],
+      ['Dynamic viewport units', css('height: 100dvh')],
+      ['Content visibility', css('content-visibility: auto')],
+      ['CSS anchor positioning', css('anchor-name: --probe-anchor')],
+      ['Popover API', has(window.HTMLElement && window.HTMLElement.prototype, 'showPopover')],
+      ['Declarative Shadow DOM parser', (() => { try { const t=document.createElement('template'); t.setHTMLUnsafe('<p>x</p>'); return !!t.content; } catch (_) { return false; } })()],
+      ['Speculation Rules API', !!(window.HTMLScriptElement && HTMLScriptElement.supports && HTMLScriptElement.supports('speculationrules'))]
+    ]},
+    { title: 'Device and native integration APIs', items: [
+      ['Geolocation API', has(navigator, 'geolocation')],
+      ['Vibration API', has(navigator, 'vibrate')],
+      ['Web Share API (native/adapter)', has(navigator, 'share')],
+      ['Clipboard API', has(navigator, 'clipboard')],
+      ['File System Access picker', has(window, 'showOpenFilePicker')],
+      ['Web Bluetooth API', has(navigator, 'bluetooth')],
+      ['WebUSB API', has(navigator, 'usb')],
+      ['Web Serial API', has(navigator, 'serial')],
+      ['Web NFC API', has(window, 'NDEFReader')],
+      ['Web Notifications API', has(window, 'Notification')],
+      ['Push API', has(window, 'PushManager')],
+      ['WebAuthn / PublicKeyCredential', has(window, 'PublicKeyCredential')],
+      ['Payment Request API', has(window, 'PaymentRequest')],
+      ['Device Orientation API', has(window, 'DeviceOrientationEvent')]
+    ]}
+  ];
+
+  let supported = 0, total = 0;
+  for (const group of groups) {
+    const section = document.createElement('section');
+    const heading = document.createElement('h2');
+    heading.textContent = group.title;
+    section.appendChild(heading);
+    const grid = document.createElement('div');
+    grid.className = 'grid';
+    for (const [name, available] of group.items) {
+      total++;
+      if (available) supported++;
+      const card = document.createElement('div');
+      card.className = 'item';
+      const label = document.createElement('span');
+      label.className = 'name';
+      label.textContent = name;
+      const status = document.createElement('span');
+      status.className = `state ${available ? 'yes' : 'no'}`;
+      status.textContent = available ? 'Present' : 'Not exposed';
+      card.append(label, status);
+      const detail = document.createElement('div');
+      detail.className = 'detail';
+      detail.textContent = available
+        ? 'API surface is available; permissions, hardware, secure context and server policy may still apply.'
+        : 'Not exposed by this active WebView provider or browser context.';
+      card.appendChild(detail);
+      grid.appendChild(card);
+    }
+    section.appendChild(grid);
+    results.appendChild(section);
+  }
+  document.getElementById('count').textContent = `${supported} / ${total} APIs exposed`;
+
+  const shareButton = document.getElementById('share-test');
+  const shareResult = document.getElementById('share-result');
+  if (typeof navigator.share === 'function') {
+    shareButton.hidden = false;
+    shareButton.addEventListener('click', async () => {
+      shareResult.hidden = false;
+      shareResult.textContent = 'Opening share chooser…';
+      try {
+        await navigator.share({
+          title: 'WebView capability test',
+          text: 'The native Web Share adapter is available.',
+          url: location.href
+        });
+        shareResult.textContent = 'Share chooser opened.';
+      } catch (error) {
+        shareResult.textContent = `${error && error.name ? error.name : 'Error'}: ${error && error.message ? error.message : 'Share failed'}`;
+      }
+    });
+  }
+})();
+</script>
+</body>
+</html>

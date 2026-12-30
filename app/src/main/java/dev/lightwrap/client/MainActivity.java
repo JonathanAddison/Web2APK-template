@@ -4,16 +4,14 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DownloadManager;
-import android.app.Dialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
-import android.content.SharedPreferences;
-import android.graphics.Color;
-import android.graphics.drawable.GradientDrawable;
 import android.graphics.Bitmap;
+import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -21,64 +19,70 @@ import android.os.Environment;
 import android.os.Message;
 import android.provider.MediaStore;
 import android.text.TextUtils;
-import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowManager;
 import android.webkit.CookieManager;
-import android.webkit.DownloadListener;
+import android.webkit.GeolocationPermissions;
 import android.webkit.PermissionRequest;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
-import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.ProgressBar;
-import android.widget.Button;
-import android.widget.CheckBox;
-import android.widget.EditText;
-import android.widget.LinearLayout;
-import android.widget.Toast;
 import android.widget.TextView;
-import android.widget.ScrollView;
-import android.widget.Switch;
+import android.widget.Toast;
 
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import androidx.core.view.WindowCompat;
-import androidx.webkit.WebSettingsCompat;
-import androidx.webkit.WebViewFeature;
-import androidx.webkit.ProxyConfig;
-import androidx.webkit.ProxyController;
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
+import androidx.webkit.WebSettingsCompat;
+import androidx.webkit.WebViewCompat;
+import androidx.webkit.WebViewFeature;
+import androidx.webkit.WebViewOutcomeReceiver;
+import androidx.webkit.WebViewStartUpConfig;
+import androidx.webkit.WebViewStartUpResult;
+import androidx.webkit.WebViewStartupException;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
+/**
+ * A minimal native host for the device's Android System WebView.
+ *
+ * The Activity intentionally has no native toolbar, translation UI or proxy UI.
+ * Website rendering and web platform features come from the installed WebView
+ * provider, while this class provides Android integration for navigation,
+ * files, media permissions, downloads and renderer recovery.
+ */
 public final class MainActivity extends Activity {
     private static final int REQUEST_FILE_CHOOSER = 4101;
     private static final int REQUEST_WEB_PERMISSIONS = 4102;
+    private static final int REQUEST_DOWNLOAD_PERMISSION = 4103;
+    private static final int REQUEST_GEOLOCATION_PERMISSION = 4104;
 
     private FrameLayout root;
-    private WebView webView;
-    private ProgressBar progressBar;
     private SwipeRefreshLayout swipeRefreshLayout;
-    private Button translateButton;
-    private SharedPreferences preferences;
-    private PageTranslationBridge translationBridge;
-    private boolean pageTranslated;
-    private ProxyDiscovery proxyDiscovery;
+    private ProgressBar progressBar;
+    private WebView webView;
+    private final List<WebView> transientPopupViews = new ArrayList<>();
 
     private ValueCallback<Uri[]> filePathCallback;
     private Uri cameraOutputUri;
@@ -88,12 +92,35 @@ public final class MainActivity extends Activity {
     private AlertDialog pendingPermissionDialog;
     private String[] pendingWebResources = new String[0];
 
+    private GeolocationPermissions.Callback pendingGeolocationCallback;
+    private String pendingGeolocationOrigin;
+    private AlertDialog pendingGeolocationDialog;
+
+    private final ArrayList<DownloadSpec> pendingDownloads = new ArrayList<>();
+    private boolean downloadPermissionRequestPending;
+
+    private View fullscreenCustomView;
+    private WebChromeClient.CustomViewCallback fullscreenCustomViewCallback;
+    private int previousSystemUiVisibility;
+    private boolean windowWasKeepingScreenOn;
+    private int previousRequestedOrientation;
+    private boolean fullscreenChangedOrientation;
+    private PlatformBackHandler platformBackHandler;
+    private boolean activityDestroyed;
+
+    private ExecutorService webViewStartupExecutor;
+    private boolean webViewStartupComplete;
+    private long lastUserInteractionAtMs;
+
     private String startUrl;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        // Remove preferences written by the retired proxy and translation UI
+        // when an existing installation upgrades to this menu-free build.
+        deleteSharedPreferences("web2apk_settings");
         startUrl = decodeStartUrl();
         Window window = getWindow();
         WindowCompat.setDecorFitsSystemWindows(window, true);
@@ -101,35 +128,8 @@ public final class MainActivity extends Activity {
         window.setNavigationBarColor(Color.BLACK);
         window.getDecorView().setSystemUiVisibility(0);
 
-        preferences = getSharedPreferences("web2apk_settings", MODE_PRIVATE);
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
-
-        LinearLayout pageLayout = new LinearLayout(this);
-        pageLayout.setOrientation(LinearLayout.VERTICAL);
-        root.addView(pageLayout, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-        ));
-
-        LinearLayout toolbar = new LinearLayout(this);
-        toolbar.setOrientation(LinearLayout.HORIZONTAL);
-        toolbar.setGravity(Gravity.CENTER_VERTICAL);
-        toolbar.setBackgroundColor(Color.rgb(20, 20, 20));
-        Button refreshButton = createToolbarButton("⟳");
-        refreshButton.setOnClickListener(v -> {
-            if (webView != null) webView.reload();
-        });
-        translateButton = createToolbarButton("ترجمه");
-        translateButton.setOnClickListener(v -> togglePageTranslation());
-        Button settingsButton = createToolbarButton("⚙");
-        settingsButton.setOnClickListener(v -> showSettingsDialog());
-        toolbar.addView(refreshButton, new LinearLayout.LayoutParams(0, dp(44), 1f));
-        toolbar.addView(translateButton, new LinearLayout.LayoutParams(0, dp(44), 2f));
-        toolbar.addView(settingsButton, new LinearLayout.LayoutParams(0, dp(44), 1f));
-        pageLayout.addView(toolbar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(44)
-        ));
 
         swipeRefreshLayout = new SwipeRefreshLayout(this);
         swipeRefreshLayout.setColorSchemeColors(Color.rgb(128, 203, 196));
@@ -137,121 +137,183 @@ public final class MainActivity extends Activity {
                 webView != null && webView.canScrollVertically(-1)
         );
         swipeRefreshLayout.setOnRefreshListener(() -> {
-            if (webView != null) webView.reload();
-            else swipeRefreshLayout.setRefreshing(false);
+            if (webView != null) {
+                webView.reload();
+            } else {
+                swipeRefreshLayout.setRefreshing(false);
+            }
         });
-
-        webView = new WebView(this);
-        webView.setBackgroundColor(Color.BLACK);
-        swipeRefreshLayout.addView(webView, new ViewGroup.LayoutParams(
+        root.addView(swipeRefreshLayout, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
-        ));
-        pageLayout.addView(swipeRefreshLayout, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
         ));
 
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(100);
         progressBar.setProgress(0);
-        progressBar.setProgressTintList(android.content.res.ColorStateList.valueOf(Color.rgb(128, 203, 196)));
-        progressBar.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(Color.rgb(128, 203, 196)));
-        FrameLayout.LayoutParams progressParams = new FrameLayout.LayoutParams(
+        progressBar.setProgressTintList(android.content.res.ColorStateList.valueOf(
+                Color.rgb(128, 203, 196)));
+        progressBar.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(
+                Color.rgb(128, 203, 196)));
+        root.addView(progressBar, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 dp(2),
                 Gravity.TOP
-        );
-        root.addView(progressBar, progressParams);
+        ));
+
         setContentView(root);
-
-        attachTranslationBridge();
-        configureWebView();
-
-        applyProxySettings(false, () -> {
-            if (isFinishing() || isDestroyed()) return;
-            if (savedInstanceState != null && webView.restoreState(savedInstanceState) != null) {
-                // Restored WebView history/state.
-            } else {
-                webView.loadUrl(startUrl);
-            }
-        });
+        startWebViewStartup(savedInstanceState);
     }
 
-    private Button createToolbarButton(String label) {
-        Button button = new Button(this);
-        button.setText(label);
-        button.setAllCaps(false);
-        button.setTextColor(Color.rgb(128, 203, 196));
-        button.setBackgroundColor(Color.TRANSPARENT);
-        return button;
-    }
-
-    private void attachTranslationBridge() {
-        if (translationBridge != null) translationBridge.close();
-        String target = preferences.getString("translation_target", "fa");
-        translationBridge = new PageTranslationBridge(this, webView, target,
-                (success, message) -> {
-                    pageTranslated = success;
-                    if (translateButton != null) {
-                        translateButton.setText(pageTranslated ? "بازگردانی" : "ترجمه");
-                    }
-                });
-        webView.addJavascriptInterface(translationBridge, "NativePageTranslator");
-    }
-
-    private int dp(float value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
-    }
-
-    private String decodeStartUrl() {
+    /**
+     * Starts WebView's provider initialization before constructing the first
+     * WebView. No android.webkit/androidx.webkit API (including feature checks)
+     * is called until the startup callback is delivered.
+     */
+    private void startWebViewStartup(Bundle savedInstanceState) {
+        webViewStartupExecutor = Executors.newSingleThreadExecutor();
         try {
-            byte[] decoded = android.util.Base64.decode(BuildConfig.START_URL_B64, android.util.Base64.DEFAULT);
-            String value = new String(decoded, StandardCharsets.UTF_8).trim();
-            Uri uri = Uri.parse(value);
-            if (!"https".equalsIgnoreCase(uri.getScheme()) || TextUtils.isEmpty(uri.getHost())) {
-                return "https://example.com";
-            }
-            return value;
+            WebViewStartUpConfig config = new WebViewStartUpConfig.Builder(
+                    webViewStartupExecutor
+            ).build();
+
+            WebViewCompat.startUpWebView(
+                    getApplicationContext(),
+                    config,
+                    new WebViewOutcomeReceiver<WebViewStartUpResult, WebViewStartupException>() {
+                        @Override
+                        public void onResult(WebViewStartUpResult result) {
+                            webViewStartupComplete = true;
+                            shutdownWebViewStartupExecutor();
+                            if (isFinishing() || isDestroyed() || webView != null) return;
+                            initializeWebView(savedInstanceState, null);
+                        }
+
+                        @Override
+                        public void onError(WebViewStartupException error) {
+                            shutdownWebViewStartupExecutor();
+                            if (isFinishing() || isDestroyed()) return;
+                            showStartupFailure();
+                        }
+                    }
+            );
         } catch (RuntimeException error) {
-            return "https://example.com";
+            shutdownWebViewStartupExecutor();
+            showStartupFailure();
         }
     }
 
-    private void configureWebView() {
-        WebSettings settings = webView.getSettings();
+    private void shutdownWebViewStartupExecutor() {
+        ExecutorService executor = webViewStartupExecutor;
+        webViewStartupExecutor = null;
+        if (executor != null) executor.shutdown();
+    }
+
+    private void showStartupFailure() {
+        progressBar.setVisibility(View.GONE);
+        TextView errorView = new TextView(this);
+        errorView.setText(
+                "موتور وب دستگاه راه‌اندازی نشد.\n"
+                        + "Android System WebView یا ارائه‌دهندهٔ WebView دستگاه را به‌روزرسانی کن."
+        );
+        errorView.setTextColor(Color.WHITE);
+        errorView.setTextSize(15);
+        errorView.setGravity(Gravity.CENTER);
+        errorView.setPadding(dp(28), dp(24), dp(28), dp(24));
+        root.addView(errorView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+    }
+
+    private void initializeWebView(Bundle savedInstanceState, String recoveryUrl) {
+        if (webView != null || isFinishing() || isDestroyed()) return;
+
+        try {
+            WebView created = new WebView(this);
+            created.setBackgroundColor(Color.BLACK);
+            webView = created;
+            swipeRefreshLayout.addView(created, 0, new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+            ));
+
+            configureWebView(created);
+
+            if (!TextUtils.isEmpty(recoveryUrl)) {
+                created.loadUrl(recoveryUrl);
+            } else if (savedInstanceState != null && created.restoreState(savedInstanceState) != null) {
+                // The previous WebView navigation stack and state were restored.
+            } else {
+                created.loadUrl(startUrl);
+            }
+        } catch (RuntimeException error) {
+            if (webView != null) {
+                detachAndDestroyWebView(webView);
+                webView = null;
+            }
+            showStartupFailure();
+        }
+    }
+
+    private void configureWebView(WebView target) {
+        WebSettings settings = target.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setLoadsImagesAutomatically(true);
         settings.setJavaScriptCanOpenWindowsAutomatically(true);
         settings.setSupportMultipleWindows(true);
-        // Allow user-initiated and inline autoplay previews used by modern video sites.
         settings.setMediaPlaybackRequiresUserGesture(false);
+        settings.setGeolocationEnabled(true);
+        settings.setUseWideViewPort(true);
+        settings.setLoadWithOverviewMode(false);
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(true);
+        settings.setAllowFileAccessFromFileURLs(false);
+        settings.setAllowUniversalAccessFromFileURLs(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-        settings.setBuiltInZoomControls(false);
+        // Keep pinch zoom available for accessibility while hiding legacy zoom buttons.
+        settings.setBuiltInZoomControls(true);
         settings.setDisplayZoomControls(false);
+        settings.setSupportZoom(true);
         settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+
+        // Safe Browsing is available from Android 8.0, the project's minimum API.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             settings.setSafeBrowsingEnabled(true);
         }
 
-        // The Android theme is dark. WebView first honors the site's own dark CSS,
-        // then applies algorithmic darkening when the site has no dark theme.
+        // Preserve the website's own color-scheme first; darken only as a fallback.
         if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
             WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, true);
         }
 
+        // The wrapper never displays favicons, so avoid their extra requests/cache use.
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOWNLOAD_FAVICONS_ENABLED)) {
+            WebSettingsCompat.setDownloadFaviconsEnabled(settings, false);
+        }
+
+        // Keep eligible pages alive for fast history navigation on providers that support it.
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.BACK_FORWARD_CACHE)) {
+            WebSettingsCompat.setBackForwardCacheEnabled(settings, true);
+        }
+
         CookieManager cookieManager = CookieManager.getInstance();
         cookieManager.setAcceptCookie(true);
-        // Some SSO and embedded web apps rely on third-party cookies. Each APK
-        // still has its own app UID and private WebView data directory.
-        cookieManager.setAcceptThirdPartyCookies(webView, true);
+        // Some embedded SSO providers require third-party cookies. Different APK
+        // package IDs still have separate UIDs and isolated WebView data directories.
+        cookieManager.setAcceptThirdPartyCookies(target, true);
 
-        // WebView debugging is intentionally disabled in distributed builds.
-        WebView.setWebContentsDebuggingEnabled(false);
+        // Enable remote inspection only in debug variants, never in release APKs.
+        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
 
-        webView.setWebViewClient(new WebViewClient() {
+        // Web Share is not exposed by stock Android WebView. Provide a small,
+        // origin-restricted native implementation only for the configured site.
+        // If the installed provider lacks the required Jetpack WebKit features,
+        // the site continues normally and navigator.share remains unavailable.
+        WebShareBridge.install(this, target, startUrl);
+
+        target.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 return routeNavigation(request.getUrl());
@@ -266,79 +328,65 @@ public final class MainActivity extends Activity {
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 progressBar.setVisibility(View.VISIBLE);
                 progressBar.setProgress(5);
-                pageTranslated = false;
-                if (translationBridge != null) translationBridge.cancelPendingTranslation();
-                if (translateButton != null) translateButton.setText("ترجمه");
+                updateBackCallbackRegistration();
                 super.onPageStarted(view, url, favicon);
             }
 
             @Override
             public void onPageFinished(WebView view, String url) {
-                CookieManager.getInstance().flush();
                 progressBar.setProgress(100);
                 progressBar.setVisibility(View.GONE);
                 if (swipeRefreshLayout != null) swipeRefreshLayout.setRefreshing(false);
+                updateBackCallbackRegistration();
                 super.onPageFinished(view, url);
             }
 
             @Override
-            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+            public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+                updateBackCallbackRegistration();
+                super.doUpdateVisitedHistory(view, url, isReload);
+            }
+
+            @Override
+            public void onReceivedError(
+                    WebView view,
+                    WebResourceRequest request,
+                    WebResourceError error
+            ) {
                 if (request.isForMainFrame()) {
-                    if (swipeRefreshLayout != null) swipeRefreshLayout.setRefreshing(false);
                     progressBar.setVisibility(View.GONE);
+                    if (swipeRefreshLayout != null) swipeRefreshLayout.setRefreshing(false);
                 }
                 super.onReceivedError(view, request, error);
             }
 
             @Override
             public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
-                // A Chromium renderer can be reclaimed by Android under memory pressure.
-                // Tear down the dead view completely and recreate it rather than leaving
-                // the Activity stuck on a blank page or crashing the host process.
                 String restoreUrl = view.getUrl();
-                if (filePathCallback != null) {
-                    filePathCallback.onReceiveValue(null);
-                    filePathCallback = null;
-                }
-                if (pendingWebPermissionRequest != null) {
-                    pendingWebPermissionRequest.deny();
-                    pendingWebPermissionRequest = null;
-                    pendingWebResources = new String[0];
-                }
-                if (pendingPermissionDialog != null) {
-                    pendingPermissionDialog.dismiss();
-                    pendingPermissionDialog = null;
-                }
-                ViewGroup parent = (ViewGroup) view.getParent();
-                if (parent != null) parent.removeView(view);
-                view.stopLoading();
-                view.setWebChromeClient(null);
-                view.setWebViewClient(null);
-                view.destroy();
+                hideFullscreenCustomView(false);
+                clearPendingFileChooser();
+                clearPendingWebPermission(true);
+                finishPendingGeolocation(false);
 
-                webView = new WebView(MainActivity.this);
-                webView.setBackgroundColor(Color.BLACK);
-                swipeRefreshLayout.addView(webView, 0, new ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                ));
-                attachTranslationBridge();
-                configureWebView();
-                webView.loadUrl(TextUtils.isEmpty(restoreUrl) ? startUrl : restoreUrl);
+                if (webView == view) webView = null;
+                updateBackCallbackRegistration();
+                detachAndDestroyWebView(view);
+                progressBar.setVisibility(View.VISIBLE);
+                progressBar.setProgress(0);
+
+                // WebView startup has already completed in this process, so a replacement
+                // instance can now be created directly on the main thread.
+                initializeWebView(null, TextUtils.isEmpty(restoreUrl) ? startUrl : restoreUrl);
                 showToast("موتور صفحه دوباره راه‌اندازی شد.");
                 return true;
             }
         });
 
-        webView.setWebChromeClient(new WebChromeClient() {
+        target.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onProgressChanged(WebView view, int newProgress) {
                 progressBar.setProgress(newProgress);
-                if (newProgress >= 100) {
-                    progressBar.setVisibility(View.GONE);
-                } else if (progressBar.getVisibility() != View.VISIBLE) {
-                    progressBar.setVisibility(View.VISIBLE);
-                }
+                progressBar.setVisibility(newProgress >= 100 ? View.GONE : View.VISIBLE);
             }
 
             @Override
@@ -347,27 +395,29 @@ public final class MainActivity extends Activity {
                     ValueCallback<Uri[]> callback,
                     FileChooserParams params
             ) {
-                if (filePathCallback != null) {
-                    filePathCallback.onReceiveValue(null);
-                }
+                clearPendingFileChooser();
                 filePathCallback = callback;
                 cameraOutputUri = null;
                 cameraOutputFile = null;
-
                 try {
                     launchFileChooser(params);
                     return true;
                 } catch (Exception error) {
-                    filePathCallback = null;
-                    callback.onReceiveValue(null);
+                    clearPendingFileChooser();
                     showToast("باز کردن انتخاب‌گر فایل ممکن نشد.");
-                    return false;
+                    return true;
                 }
             }
 
             @Override
-            public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
-                return routePopupIntoMainWebView(resultMsg);
+            public boolean onCreateWindow(
+                    WebView view,
+                    boolean isDialog,
+                    boolean isUserGesture,
+                    Message resultMsg
+            ) {
+                // Match browser popup blocking: an explicit user gesture is required.
+                return isUserGesture && routePopupIntoMainWebView(resultMsg);
             }
 
             @Override
@@ -379,34 +429,147 @@ public final class MainActivity extends Activity {
             public void onPermissionRequestCanceled(PermissionRequest request) {
                 runOnUiThread(() -> {
                     if (pendingWebPermissionRequest == request) {
-                        pendingWebPermissionRequest = null;
-                        pendingWebResources = new String[0];
-                        if (pendingPermissionDialog != null) {
-                            pendingPermissionDialog.dismiss();
-                            pendingPermissionDialog = null;
-                        }
+                        clearPendingWebPermission(false);
                     }
                 });
             }
+
+            @Override
+            public void onGeolocationPermissionsShowPrompt(
+                    String origin,
+                    GeolocationPermissions.Callback callback
+            ) {
+                showGeolocationPermissionPrompt(origin, callback);
+            }
+
+            @Override
+            public void onGeolocationPermissionsHidePrompt() {
+                finishPendingGeolocation(false);
+            }
+
+            @Override
+            public void onShowCustomView(View view, CustomViewCallback callback) {
+                showFullscreenCustomView(
+                        view,
+                        ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+                        callback
+                );
+            }
+
+            @Override
+            public void onShowCustomView(
+                    View view,
+                    int requestedOrientation,
+                    CustomViewCallback callback
+            ) {
+                showFullscreenCustomView(view, requestedOrientation, callback);
+            }
+
+            @Override
+            public void onHideCustomView() {
+                hideFullscreenCustomView(false);
+            }
         });
 
-        webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) ->
+        target.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) ->
                 enqueueDownload(url, userAgent, contentDisposition, mimeType)
         );
+        target.setFocusable(true);
+        target.setFocusableInTouchMode(true);
+    }
 
-        webView.setFocusable(true);
-        webView.setFocusableInTouchMode(true);
+    private void showFullscreenCustomView(
+            View view,
+            int requestedOrientation,
+            WebChromeClient.CustomViewCallback callback
+    ) {
+        if (view == null || callback == null) return;
+        if (fullscreenCustomView != null) {
+            callback.onCustomViewHidden();
+            return;
+        }
+
+        if (view.getParent() instanceof ViewGroup) {
+            ((ViewGroup) view.getParent()).removeView(view);
+        }
+
+        fullscreenCustomView = view;
+        fullscreenCustomViewCallback = callback;
+        fullscreenChangedOrientation = requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                && requestedOrientation != getRequestedOrientation();
+        if (fullscreenChangedOrientation) {
+            previousRequestedOrientation = getRequestedOrientation();
+            setRequestedOrientation(requestedOrientation);
+        }
+        Window window = getWindow();
+        View decor = window.getDecorView();
+        previousSystemUiVisibility = decor.getSystemUiVisibility();
+        windowWasKeepingScreenOn = (window.getAttributes().flags
+                & WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0;
+
+        swipeRefreshLayout.setVisibility(View.GONE);
+        progressBar.setVisibility(View.GONE);
+        root.addView(view, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
+        ));
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        decor.setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+        );
+        updateBackCallbackRegistration();
     }
 
     /**
-     * All ordinary web links (including links to other domains) stay in this WebView.
-     * Non-web schemes such as tel: and mailto: are handed to their matching Android app.
+     * @param notifyWebView true only when Android UI (for example Back) dismisses
+     *                      the custom view; WebView's onHideCustomView callback
+     *                      already represents the page-initiated dismissal.
+     */
+    private void hideFullscreenCustomView(boolean notifyWebView) {
+        View customView = fullscreenCustomView;
+        if (customView == null) return;
+
+        fullscreenCustomView = null;
+        if (customView.getParent() instanceof ViewGroup) {
+            ((ViewGroup) customView.getParent()).removeView(customView);
+        }
+        if (swipeRefreshLayout != null) swipeRefreshLayout.setVisibility(View.VISIBLE);
+        if (fullscreenChangedOrientation) {
+            fullscreenChangedOrientation = false;
+            setRequestedOrientation(previousRequestedOrientation);
+        }
+
+        Window window = getWindow();
+        if (window != null) {
+            window.getDecorView().setSystemUiVisibility(previousSystemUiVisibility);
+            if (!windowWasKeepingScreenOn) {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+        }
+
+        WebChromeClient.CustomViewCallback callback = fullscreenCustomViewCallback;
+        fullscreenCustomViewCallback = null;
+        updateBackCallbackRegistration();
+        if (notifyWebView && callback != null) callback.onCustomViewHidden();
+    }
+
+    /**
+     * Ordinary HTTP(S) navigation remains inside the WebView. Device-specific
+     * schemes (tel:, mailto:, geo:, intent:, etc.) are handed to Android apps.
      */
     private boolean routeNavigation(Uri uri) {
+        if (uri == null) return true;
         String scheme = uri.getScheme();
         if (scheme == null) return true;
 
-        if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)
+        if ("http".equalsIgnoreCase(scheme)
+                || "https".equalsIgnoreCase(scheme)
                 || "about".equalsIgnoreCase(scheme)
                 || "data".equalsIgnoreCase(scheme)
                 || "blob".equalsIgnoreCase(scheme)
@@ -415,24 +578,70 @@ public final class MainActivity extends Activity {
         }
 
         try {
+            if ("intent".equalsIgnoreCase(scheme)) {
+                Intent intent = Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME);
+                // Never allow an embedded URI to force an explicit component or selector.
+                intent.setComponent(null);
+                intent.setSelector(null);
+                intent.addCategory(Intent.CATEGORY_BROWSABLE);
+                String fallbackUrl = intent.getStringExtra("browser_fallback_url");
+                try {
+                    startActivity(intent);
+                } catch (ActivityNotFoundException missingHandler) {
+                    if (isHttpsUrl(fallbackUrl) && webView != null) {
+                        webView.loadUrl(fallbackUrl);
+                    } else {
+                        showToast("برای باز کردن این لینک برنامه‌ای پیدا نشد.");
+                    }
+                }
+                return true;
+            }
+
             Intent intent = new Intent(Intent.ACTION_VIEW, uri);
             startActivity(intent);
-        } catch (ActivityNotFoundException | SecurityException error) {
+        } catch (ActivityNotFoundException | SecurityException | URISyntaxException error) {
             showToast("برای این نوع لینک برنامه‌ای پیدا نشد.");
         }
         return true;
     }
 
+    private boolean isHttpsUrl(String value) {
+        if (TextUtils.isEmpty(value)) return false;
+        Uri candidate = Uri.parse(value);
+        return "https".equalsIgnoreCase(candidate.getScheme())
+                && !TextUtils.isEmpty(candidate.getHost());
+    }
+
+    /**
+     * Handles target="_blank" by letting a lightweight hidden WebView resolve
+     * the popup URL and then forwarding it to the primary WebView.
+     */
     private boolean routePopupIntoMainWebView(Message resultMsg) {
         if (resultMsg == null || !(resultMsg.obj instanceof WebView.WebViewTransport)) {
             return false;
         }
 
-        WebView popup = new WebView(this);
+        WebView popup;
+        try {
+            popup = new WebView(this);
+        } catch (RuntimeException error) {
+            return false;
+        }
         popup.setVisibility(View.INVISIBLE);
         popup.getSettings().setJavaScriptEnabled(true);
         popup.getSettings().setDomStorageEnabled(true);
+        popup.getSettings().setJavaScriptCanOpenWindowsAutomatically(true);
         popup.getSettings().setMediaPlaybackRequiresUserGesture(false);
+        popup.getSettings().setAllowFileAccess(false);
+        popup.getSettings().setAllowContentAccess(true);
+        popup.getSettings().setAllowFileAccessFromFileURLs(false);
+        popup.getSettings().setAllowUniversalAccessFromFileURLs(false);
+        popup.getSettings().setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        popup.getSettings().setSupportMultipleWindows(false);
+        popup.getSettings().setSupportZoom(false);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            popup.getSettings().setSafeBrowsingEnabled(true);
+        }
         CookieManager.getInstance().setAcceptThirdPartyCookies(popup, true);
         root.addView(popup, new FrameLayout.LayoutParams(1, 1));
 
@@ -444,12 +653,11 @@ public final class MainActivity extends Activity {
                 Uri destination = Uri.parse(url);
                 if ("http".equalsIgnoreCase(destination.getScheme())
                         || "https".equalsIgnoreCase(destination.getScheme())) {
-                    webView.loadUrl(url);
+                    if (webView != null) webView.loadUrl(url);
                 } else {
                     routeNavigation(destination);
                 }
-                root.removeView(popup);
-                popup.destroy();
+                destroyPopup(popup);
             }
 
             @Override
@@ -462,8 +670,15 @@ public final class MainActivity extends Activity {
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 forward(url);
             }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                destroyPopup(popup);
+                return true;
+            }
         };
         popup.setWebViewClient(popupClient);
+        transientPopupViews.add(popup);
 
         WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
         transport.setWebView(popup);
@@ -471,617 +686,30 @@ public final class MainActivity extends Activity {
         return true;
     }
 
-    private void togglePageTranslation() {
-        if (webView == null) return;
-        if (pageTranslated) {
-            webView.evaluateJavascript(
-                    "if(window.__nativeUndoTranslation){window.__nativeUndoTranslation();}",
-                    value -> {
-                        pageTranslated = false;
-                        translateButton.setText("ترجمه");
-                    }
+    private void destroyPopup(WebView popup) {
+        if (popup == null || !transientPopupViews.remove(popup)) return;
+        detachAndDestroyWebView(popup);
+    }
+
+    private String decodeStartUrl() {
+        try {
+            byte[] decoded = android.util.Base64.decode(
+                    BuildConfig.START_URL_B64,
+                    android.util.Base64.DEFAULT
             );
-            return;
-        }
-        if (translationBridge != null) translationBridge.armForUserGesture();
-        String script = "(function(){"
-                + "if(!document.body||!window.NativePageTranslator)return;"
-                + "var nodes=[],texts=[],total=0;"
-                + "var skip='script,style,noscript,textarea,input,select,option,code,pre,svg,[contenteditable=\"true\"],[aria-hidden=\"true\"]';"
-                + "var walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);"
-                + "var n;while((n=walker.nextNode())&&nodes.length<250&&total<18000){"
-                + "var p=n.parentElement,t=n.nodeValue||'';"
-                + "if(!p||!t.trim()||t.trim().length<2||t.length>1200||p.closest(skip))continue;"
-                + "nodes.push(n);texts.push(t);total+=t.length;}"
-                + "if(!nodes.length){NativePageTranslator.translatePage('[]');return;}"
-                + "window.__nativeTranslateNodes=nodes;"
-                + "window.__nativeOriginalTexts=nodes.map(function(x){return x.nodeValue;});"
-                + "window.__nativeApplyTranslations=function(json){try{var a=JSON.parse(json);"
-                + "for(var i=0;i<nodes.length&&i<a.length;i++){if(nodes[i].isConnected)nodes[i].nodeValue=a[i];}}catch(e){}};"
-                + "window.__nativeUndoTranslation=function(){for(var i=0;i<nodes.length&&i<window.__nativeOriginalTexts.length;i++)"
-                + "{if(nodes[i].isConnected)nodes[i].nodeValue=window.__nativeOriginalTexts[i];}};"
-                + "NativePageTranslator.translatePage(JSON.stringify(texts));"
-                + "})();";
-        webView.evaluateJavascript(script, null);
-    }
-
-    private void showSettingsDialog() {
-        new AlertDialog.Builder(this)
-                .setTitle("تنظیمات")
-                .setItems(new String[]{"مدیریت پراکسی و منابع", "تنظیم دستی پراکسی", "زبان ترجمه"}, (dialog, which) -> {
-                    if (which == 0) showProxyManagerDialog();
-                    else if (which == 1) showProxyDialog();
-                    else showTranslationLanguageDialog();
-                })
-                .setNegativeButton("بستن", null)
-                .show();
-    }
-
-    private void showProxyManagerDialog() {
-        final List<ProxySourceStore.Source> sources = ProxySourceStore.load(preferences);
-        final Dialog manager = new Dialog(this);
-        LinearLayout shell = new LinearLayout(this);
-        shell.setOrientation(LinearLayout.VERTICAL);
-        shell.setPadding(dp(18), dp(14), dp(18), dp(14));
-        shell.setBackground(proxyDrawable(Color.rgb(10, 17, 22), dp(24)));
-
-        LinearLayout header = new LinearLayout(this);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout titleBox = new LinearLayout(this);
-        titleBox.setOrientation(LinearLayout.VERTICAL);
-        TextView title = proxyText("PROXY CONTROL", 18, Color.WHITE, true);
-        TextView subtitle = proxyText("منابع، آزمایش زنده و اتصال WebView", 12, Color.rgb(153, 174, 181), false);
-        titleBox.addView(title);
-        titleBox.addView(subtitle);
-        header.addView(titleBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Button close = proxyButton("✕");
-        close.setOnClickListener(v -> manager.dismiss());
-        header.addView(close, new LinearLayout.LayoutParams(dp(44), dp(42)));
-        shell.addView(header);
-
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(0, dp(12), 0, dp(12));
-        scroll.addView(content);
-        shell.addView(scroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        LinearLayout sourceCard = proxyCard();
-        LinearLayout sourceHeader = new LinearLayout(this);
-        sourceHeader.setGravity(Gravity.CENTER_VERTICAL);
-        TextView sourceTitle = proxyText("منابع فهرست", 16, Color.WHITE, true);
-        sourceHeader.addView(sourceTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Button addSource = proxyButton("+ افزودن");
-        sourceHeader.addView(addSource);
-        sourceCard.addView(sourceHeader);
-        TextView sourceHint = proxyText("منابع فعال در اسکن بعدی خوانده می‌شوند. URL باید HTTPS و پاسخ آن JSON آرایه‌ای یا متن host:port باشد.", 12,
-                Color.rgb(145, 165, 174), false);
-        sourceCard.addView(sourceHint);
-        LinearLayout sourceRows = new LinearLayout(this);
-        sourceRows.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams sourceRowsParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        sourceRowsParams.topMargin = dp(8);
-        sourceCard.addView(sourceRows, sourceRowsParams);
-        content.addView(sourceCard);
-
-        LinearLayout liveCard = proxyCard();
-        TextView liveTitle = proxyText("آزمایش زنده", 16, Color.WHITE, true);
-        TextView liveStatus = proxyText("آماده · هنوز اسکن شروع نشده", 13, Color.rgb(128, 203, 196), true);
-        TextView liveStats = proxyText("0 تست‌شده   ·   0 فعال   ·   0 ناموفق", 12, Color.rgb(170, 190, 197), false);
-        ProgressBar liveProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        liveProgress.setMax(100);
-        liveProgress.setProgress(0);
-        liveProgress.setProgressTintList(android.content.res.ColorStateList.valueOf(Color.rgb(80, 220, 190)));
-        liveProgress.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(Color.rgb(39, 57, 64)));
-        TextView liveLog = proxyText("گزارش رویدادهای اسکن اینجا نمایش داده می‌شود.", 11,
-                Color.rgb(180, 198, 204), false);
-        liveLog.setGravity(Gravity.TOP | Gravity.START);
-        liveLog.setBackground(proxyDrawable(Color.rgb(5, 11, 15), dp(12)));
-        liveLog.setPadding(dp(12), dp(10), dp(12), dp(10));
-        ScrollView logScroll = new ScrollView(this);
-        logScroll.setFillViewport(true);
-        logScroll.setVerticalScrollBarEnabled(true);
-        logScroll.addView(liveLog, new ScrollView.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        liveCard.addView(liveTitle);
-        liveCard.addView(liveStatus);
-        LinearLayout.LayoutParams statsParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        statsParams.topMargin = dp(6);
-        liveCard.addView(liveStats, statsParams);
-        LinearLayout.LayoutParams progressParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(6));
-        progressParams.topMargin = dp(10);
-        liveCard.addView(liveProgress, progressParams);
-        LinearLayout.LayoutParams logParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(170));
-        logParams.topMargin = dp(10);
-        liveCard.addView(logScroll, logParams);
-        LinearLayout.LayoutParams liveCardParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        liveCardParams.topMargin = dp(12);
-        content.addView(liveCard, liveCardParams);
-
-        LinearLayout actions = new LinearLayout(this);
-        actions.setGravity(Gravity.CENTER_VERTICAL);
-        Button scanButton = proxyButton("▶  شروع اسکن");
-        actions.addView(scanButton, new LinearLayout.LayoutParams(0, dp(48), 1f));
-        Button resetSources = proxyButton("بازنشانی منابع");
-        LinearLayout.LayoutParams resetParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
-        resetParams.leftMargin = dp(8);
-        actions.addView(resetSources, resetParams);
-        LinearLayout.LayoutParams actionsParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        actionsParams.topMargin = dp(12);
-        content.addView(actions, actionsParams);
-
-        LinearLayout resultsCard = proxyCard();
-        TextView resultsTitle = proxyText("پراکسی‌های تأییدشده", 16, Color.WHITE, true);
-        TextView resultsHint = proxyText("فقط مواردی نمایش داده می‌شوند که درخواست HTTPS واقعی را با موفقیت عبور داده‌اند.",
-                12, Color.rgb(145, 165, 174), false);
-        LinearLayout resultRows = new LinearLayout(this);
-        resultRows.setOrientation(LinearLayout.VERTICAL);
-        resultsCard.addView(resultsTitle);
-        resultsCard.addView(resultsHint);
-        resultsCard.addView(resultRows);
-        LinearLayout.LayoutParams resultsParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        resultsParams.topMargin = dp(12);
-        content.addView(resultsCard, resultsParams);
-
-        Switch enabledSwitch = new Switch(this);
-        enabledSwitch.setText("فعال‌سازی پراکسی انتخاب‌شده برای WebView");
-        enabledSwitch.setTextColor(Color.WHITE);
-        enabledSwitch.setChecked(preferences.getBoolean("proxy_enabled", false));
-        LinearLayout connectionCard = proxyCard();
-        TextView selectedLabel = proxyText("اتصال فعلی: "
-                + preferences.getString("proxy_endpoint", "بدون پراکسی"), 12,
-                Color.rgb(170, 190, 197), false);
-        connectionCard.addView(enabledSwitch);
-        connectionCard.addView(selectedLabel);
-        LinearLayout.LayoutParams connectionParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        connectionParams.topMargin = dp(12);
-        content.addView(connectionCard, connectionParams);
-
-        manager.setContentView(shell);
-        manager.setOnDismissListener(dialog -> {
-            if (proxyDiscovery != null) {
-                proxyDiscovery.close();
-                proxyDiscovery = null;
-            }
-        });
-        manager.show();
-        if (manager.getWindow() != null) {
-            manager.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
-            manager.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-        }
-
-        Runnable[] refreshSources = new Runnable[1];
-        refreshSources[0] = () -> {
-            sourceRows.removeAllViews();
-            for (int i = 0; i < sources.size(); i++) {
-                final int index = i;
-                ProxySourceStore.Source source = sources.get(i);
-                LinearLayout row = new LinearLayout(this);
-                row.setOrientation(LinearLayout.VERTICAL);
-                row.setPadding(dp(10), dp(10), dp(10), dp(10));
-                row.setBackground(proxyDrawable(Color.rgb(17, 29, 36), dp(14)));
-                LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                rowParams.topMargin = dp(6);
-                sourceRows.addView(row, rowParams);
-
-                LinearLayout rowTop = new LinearLayout(this);
-                rowTop.setGravity(Gravity.CENTER_VERTICAL);
-                TextView name = proxyText(source.name, 13, Color.WHITE, true);
-                rowTop.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                Switch active = new Switch(this);
-                active.setChecked(source.enabled);
-                active.setOnCheckedChangeListener((button, checked) -> {
-                    sources.set(index, source.withEnabled(checked));
-                    ProxySourceStore.save(preferences, sources);
-                });
-                rowTop.addView(active);
-                row.addView(rowTop);
-                TextView url = proxyText(source.url, 10, Color.rgb(145, 165, 174), false);
-                url.setTextIsSelectable(true);
-                row.addView(url);
-                LinearLayout rowActions = new LinearLayout(this);
-                rowActions.setGravity(Gravity.END);
-                Button edit = proxyButton("ویرایش");
-                edit.setOnClickListener(v -> showProxySourceEditor(source, (nameValue, urlValue) -> {
-                    sources.set(index, source.withValues(nameValue, urlValue));
-                    ProxySourceStore.save(preferences, sources);
-                    refreshSources[0].run();
-                }));
-                Button remove = proxyButton("حذف");
-                remove.setOnClickListener(v -> new AlertDialog.Builder(this)
-                        .setTitle("حذف منبع")
-                        .setMessage("منبع «" + source.name + "» از فهرست حذف شود؟")
-                        .setNegativeButton("لغو", null)
-                        .setPositiveButton("حذف", (d, w) -> {
-                            sources.remove(index);
-                            ProxySourceStore.save(preferences, sources);
-                            refreshSources[0].run();
-                        }).show());
-                rowActions.addView(edit);
-                rowActions.addView(remove);
-                row.addView(rowActions);
-            }
-            if (sources.isEmpty()) {
-                TextView empty = proxyText("منبعی ثبت نشده است؛ یک URL اضافه کن یا منابع پیش‌فرض را بازگردان.",
-                        12, Color.rgb(145, 165, 174), false);
-                sourceRows.addView(empty);
-            }
-        };
-        refreshSources[0].run();
-
-        addSource.setOnClickListener(v -> showProxySourceEditor(null, (nameValue, urlValue) -> {
-            sources.add(ProxySourceStore.create(nameValue, urlValue));
-            ProxySourceStore.save(preferences, sources);
-            refreshSources[0].run();
-        }));
-        resetSources.setOnClickListener(v -> new AlertDialog.Builder(this)
-                .setTitle("بازنشانی منابع")
-                .setMessage("فهرست فعلی با سه منبع پیش‌فرض جایگزین شود؟")
-                .setNegativeButton("انصراف", null)
-                .setPositiveButton("بازنشانی", (d, w) -> {
-                    sources.clear();
-                    sources.addAll(ProxySourceStore.defaults());
-                    ProxySourceStore.save(preferences, sources);
-                    refreshSources[0].run();
-                }).show());
-
-        enabledSwitch.setOnCheckedChangeListener((button, checked) -> {
-            preferences.edit().putBoolean("proxy_enabled", checked).apply();
-            applyProxySettings(true, null);
-        });
-
-        final ArrayList<String> logLines = new ArrayList<>();
-        final ArrayList<ProxyDiscovery.ProxyEntry> discovered = new ArrayList<>();
-        final boolean[] scanning = {false};
-        scanButton.setOnClickListener(v -> {
-            if (scanning[0]) {
-                if (proxyDiscovery != null) proxyDiscovery.close();
-                proxyDiscovery = null;
-                scanning[0] = false;
-                scanButton.setText("▶  شروع اسکن");
-                liveStatus.setText("اسکن لغو شد.");
-                return;
-            }
-            ArrayList<ProxySourceStore.Source> activeSources = new ArrayList<>();
-            for (ProxySourceStore.Source source : sources) if (source.enabled) activeSources.add(source);
-            if (activeSources.isEmpty()) {
-                liveStatus.setText("ابتدا حداقل یک منبع را فعال کن.");
-                return;
-            }
-            discovered.clear();
-            resultRows.removeAllViews();
-            logLines.clear();
-            liveLog.setText("");
-            liveProgress.setProgress(0);
-            liveProgress.setMax(100);
-            liveStatus.setText("در حال دریافت فهرست منابع…");
-            liveStats.setText("0 تست‌شده   ·   0 فعال   ·   0 ناموفق");
-            scanning[0] = true;
-            scanButton.setText("■  لغو اسکن");
-            if (proxyDiscovery != null) proxyDiscovery.close();
-            proxyDiscovery = new ProxyDiscovery();
-            ProxyDiscovery activeDiscovery = proxyDiscovery;
-            activeDiscovery.start(activeSources, new ProxyDiscovery.Callback() {
-                @Override
-                public void onEvent(ProxyDiscovery.Event event) {
-                    if (!manager.isShowing() || activeDiscovery != proxyDiscovery) return;
-                    if (event.total > 0) {
-                        liveProgress.setMax(event.total);
-                        liveProgress.setProgress(Math.min(event.tested, event.total));
-                    }
-                    liveStats.setText(event.tested + " تست‌شده   ·   "
-                            + event.passed + " فعال   ·   " + event.failed + " ناموفق");
-                    liveStatus.setText(event.message);
-                    logLines.add(event.message);
-                    while (logLines.size() > 35) logLines.remove(0);
-                    StringBuilder output = new StringBuilder();
-                    for (String line : logLines) output.append("› ").append(line).append('\n');
-                    liveLog.setText(output.toString());
-                    logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
-                    if (event.result != null && discovered.size() < 60) {
-                        discovered.add(event.result);
-                        addProxyResultRow(resultRows, event.result, selectedLabel, enabledSwitch, manager);
-                    }
-                }
-
-                @Override
-                public void onComplete(List<ProxyDiscovery.ProxyEntry> working, String error) {
-                    if (!manager.isShowing() || activeDiscovery != proxyDiscovery) return;
-                    scanning[0] = false;
-                    scanButton.setText("↻  اسکن دوباره");
-                    proxyDiscovery = null;
-                    activeDiscovery.close();
-                    if (working == null || working.isEmpty()) {
-                        liveStatus.setText(TextUtils.isEmpty(error)
-                                ? "پراکسی فعالی پیدا نشد." : "اسکن تمام شد: " + error);
-                    } else {
-                        liveStatus.setText("اسکن تمام شد · " + working.size() + " پراکسی فعال پیدا شد.");
-                    }
-                }
-            });
-        });
-    }
-
-    private void addProxyResultRow(LinearLayout parent, ProxyDiscovery.ProxyEntry entry,
-                                   TextView selectedLabel, Switch enabledSwitch, Dialog manager) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.VERTICAL);
-        row.setPadding(dp(10), dp(10), dp(10), dp(10));
-        row.setBackground(proxyDrawable(Color.rgb(17, 29, 36), dp(14)));
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        params.topMargin = dp(7);
-        parent.addView(row, params);
-
-        LinearLayout top = new LinearLayout(this);
-        top.setGravity(Gravity.CENTER_VERTICAL);
-        TextView country = proxyText(TextUtils.isEmpty(entry.country) ? "🌐 کشور نامشخص" : "🌐 " + entry.country
-                + (TextUtils.isEmpty(entry.countryCode) ? "" : " · " + entry.countryCode),
-                14, Color.WHITE, true);
-        top.addView(country, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView latency = proxyText(entry.verifiedLatencyMs + " ms", 12,
-                entry.verifiedLatencyMs < 1200 ? Color.rgb(80, 220, 170) : Color.rgb(255, 195, 95), true);
-        top.addView(latency);
-        row.addView(top);
-        row.addView(proxyText(entry.ip + ":" + entry.port + "   ·   Exit: " + entry.exitIp,
-                11, Color.rgb(155, 178, 185), false));
-        row.addView(proxyText("منبع: " + entry.sourceName, 10, Color.rgb(125, 149, 157), false));
-        Button use = proxyButton("استفاده از این پراکسی");
-        use.setOnClickListener(v -> {
-            preferences.edit()
-                    .putBoolean("proxy_enabled", true)
-                    .putString("proxy_endpoint", entry.endpoint())
-                    .putString("proxy_selected_country", entry.country)
-                    .putString("proxy_selected_country_code", entry.countryCode)
-                    .apply();
-            boolean wasEnabled = enabledSwitch.isChecked();
-            if (!wasEnabled) enabledSwitch.setChecked(true);
-            else applyProxySettings(true, null);
-            selectedLabel.setText("اتصال فعلی: " + entry.endpoint());
-            manager.dismiss();
-        });
-        row.addView(use);
-    }
-
-    private interface ProxySourceSaveCallback {
-        void onSave(String name, String url);
-    }
-
-    private void showProxySourceEditor(ProxySourceStore.Source source, ProxySourceSaveCallback callback) {
-        LinearLayout form = new LinearLayout(this);
-        form.setOrientation(LinearLayout.VERTICAL);
-        form.setPadding(dp(18), dp(8), dp(18), 0);
-        EditText name = new EditText(this);
-        name.setSingleLine(true);
-        name.setHint("نام منبع");
-        EditText url = new EditText(this);
-        url.setSingleLine(true);
-        url.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        url.setHint("https://example.com/proxies.json");
-        if (source != null) {
-            name.setText(source.name);
-            url.setText(source.url);
-        }
-        form.addView(name);
-        form.addView(url);
-        AlertDialog editor = new AlertDialog.Builder(this)
-                .setTitle(source == null ? "افزودن منبع پراکسی" : "ویرایش منبع")
-                .setView(form)
-                .setNegativeButton("انصراف", null)
-                .setPositiveButton("ذخیره", null)
-                .create();
-        editor.setOnShowListener(ignored -> editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-            String nameValue = name.getText().toString().trim();
-            String urlValue = url.getText().toString().trim();
-            if (nameValue.isEmpty()) {
-                name.setError("نام منبع الزامی است");
-                return;
-            }
-            if (!ProxySourceStore.isValidSourceUrl(urlValue)) {
-                url.setError("آدرس معتبر HTTPS وارد کن");
-                return;
-            }
-            editor.dismiss();
-            callback.onSave(nameValue, urlValue);
-        }));
-        editor.show();
-    }
-
-    private LinearLayout proxyCard() {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(14), dp(14), dp(14), dp(14));
-        card.setBackground(proxyDrawable(Color.rgb(14, 24, 30), dp(18)));
-        return card;
-    }
-
-    private TextView proxyText(String value, int sizeSp, int color, boolean bold) {
-        TextView text = new TextView(this);
-        text.setText(value);
-        text.setTextSize(sizeSp);
-        text.setTextColor(color);
-        if (bold) text.setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD);
-        text.setPadding(0, dp(3), 0, dp(3));
-        return text;
-    }
-
-    private Button proxyButton(String label) {
-        Button button = new Button(this);
-        button.setText(label);
-        button.setTextSize(12);
-        button.setAllCaps(false);
-        button.setTextColor(Color.rgb(128, 203, 196));
-        button.setBackground(proxyDrawable(Color.rgb(26, 49, 55), dp(12)));
-        button.setPadding(dp(10), 0, dp(10), 0);
-        return button;
-    }
-
-    private GradientDrawable proxyDrawable(int color, int radius) {
-        GradientDrawable drawable = new GradientDrawable();
-        drawable.setColor(color);
-        drawable.setCornerRadius(radius);
-        drawable.setStroke(dp(1), Color.rgb(35, 57, 64));
-        return drawable;
-    }
-
-    private void showProxyDialog() {
-        LinearLayout form = new LinearLayout(this);
-        form.setOrientation(LinearLayout.VERTICAL);
-        int padding = dp(18);
-        form.setPadding(padding, dp(8), padding, 0);
-
-        CheckBox enabled = new CheckBox(this);
-        enabled.setText("فعال‌سازی پروکسی برای WebView");
-        enabled.setTextColor(Color.WHITE);
-        enabled.setChecked(preferences.getBoolean("proxy_enabled", false));
-        form.addView(enabled);
-
-        EditText endpoint = new EditText(this);
-        endpoint.setSingleLine(true);
-        endpoint.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        endpoint.setHint("http://proxy.example:8080");
-        endpoint.setText(preferences.getString("proxy_endpoint", ""));
-        form.addView(endpoint);
-
-        EditText bypass = new EditText(this);
-        bypass.setSingleLine(false);
-        bypass.setMinLines(1);
-        bypass.setHint("دامنه‌های مستقیم، جداشده با کاما (اختیاری)");
-        bypass.setText(preferences.getString("proxy_bypass", "localhost,127.0.0.1"));
-        form.addView(bypass);
-
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("پروکسی داخلی WebView")
-                .setView(form)
-                .setNegativeButton("انصراف", null)
-                .setNeutralButton("مدیریت منابع و تست زنده", (ignored, which) -> showProxyManagerDialog())
-                .setPositiveButton("ذخیره", null)
-                .create();
-        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-            boolean useProxy = enabled.isChecked();
-            String value = endpoint.getText().toString().trim();
-            if (useProxy && !isValidProxyEndpoint(value)) {
-                endpoint.setError("آدرس باید مانند http://host:port یا https://host:port باشد");
-                return;
-            }
-            preferences.edit()
-                    .putBoolean("proxy_enabled", useProxy)
-                    .putString("proxy_endpoint", value)
-                    .putString("proxy_bypass", bypass.getText().toString().trim())
-                    .apply();
-            dialog.dismiss();
-            applyProxySettings(true, null);
-        }));
-        dialog.show();
-    }
-
-    private boolean isValidProxyEndpoint(String value) {
-        try {
+            String value = new String(decoded, StandardCharsets.UTF_8).trim();
             Uri uri = Uri.parse(value);
-            String scheme = uri.getScheme();
-            int port = uri.getPort();
-            return ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
-                    && !TextUtils.isEmpty(uri.getHost())
-                    && TextUtils.isEmpty(uri.getUserInfo())
-                    && (port == -1 || (port >= 1 && port <= 65535));
+            if (!"https".equalsIgnoreCase(uri.getScheme()) || TextUtils.isEmpty(uri.getHost())) {
+                return "https://example.com";
+            }
+            return value;
         } catch (RuntimeException error) {
-            return false;
+            return "https://example.com";
         }
     }
 
-    private void applyProxySettings(boolean reload, Runnable afterApplied) {
-        boolean enabled = preferences.getBoolean("proxy_enabled", false);
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-            if (enabled && !isFinishing() && !isDestroyed()) {
-                showToast("نسخه WebView دستگاه از تنظیم پروکسی پشتیبانی نمی‌کند.");
-            }
-            if (afterApplied != null && !isFinishing() && !isDestroyed()) afterApplied.run();
-            return;
-        }
-
-        try {
-            ProxyController controller = ProxyController.getInstance();
-            if (enabled) {
-                String endpoint = preferences.getString("proxy_endpoint", "");
-                if (!isValidProxyEndpoint(endpoint)) {
-                    showToast("تنظیمات پروکسی معتبر نیست.");
-                    if (afterApplied != null) afterApplied.run();
-                    return;
-                }
-                ProxyConfig.Builder builder = new ProxyConfig.Builder().addProxyRule(endpoint);
-                String bypass = preferences.getString("proxy_bypass", "");
-                for (String rule : bypass.split("[,\\s]+")) {
-                    String normalized = rule.trim();
-                    if (!normalized.isEmpty()) builder.addBypassRule(normalized);
-                }
-                controller.setProxyOverride(builder.build(), ContextCompat.getMainExecutor(this), () -> {
-                    if (isFinishing() || isDestroyed()) return;
-                    if (reload && webView != null) webView.reload();
-                    if (afterApplied != null) afterApplied.run();
-                    if (reload) showToast("پروکسی فعال شد.");
-                });
-            } else {
-                controller.clearProxyOverride(ContextCompat.getMainExecutor(this), () -> {
-                    if (isFinishing() || isDestroyed()) return;
-                    if (reload && webView != null) webView.reload();
-                    if (afterApplied != null) afterApplied.run();
-                    if (reload) showToast("پروکسی اختصاصی غیرفعال شد.");
-                });
-            }
-        } catch (RuntimeException error) {
-            if (!isFinishing() && !isDestroyed()) {
-                showToast("اعمال تنظیم پروکسی ناموفق بود.");
-                if (afterApplied != null) afterApplied.run();
-            }
-        }
-    }
-
-    private void showTranslationLanguageDialog() {
-        EditText language = new EditText(this);
-        language.setSingleLine(true);
-        language.setInputType(InputType.TYPE_CLASS_TEXT);
-        language.setHint("کد زبان مانند fa، en، de");
-        language.setText(preferences.getString("translation_target", "fa"));
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("زبان مقصد ترجمه")
-                .setMessage("کد زبان مقصد را وارد کن. زبان مبدأ هر صفحه خودکار تشخیص داده می‌شود.")
-                .setView(language)
-                .setNegativeButton("انصراف", null)
-                .setPositiveButton("ذخیره", null)
-                .create();
-        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-            String code = language.getText().toString().trim().toLowerCase(Locale.ROOT);
-            if (!PageTranslationBridge.isSupportedLanguage(code)) {
-                language.setError("کد زبان پشتیبانی نمی‌شود؛ نمونه: fa، en، de");
-                return;
-            }
-            if (pageTranslated && webView != null) {
-                webView.evaluateJavascript(
-                        "if(window.__nativeUndoTranslation){window.__nativeUndoTranslation();}",
-                        null
-                );
-            }
-            preferences.edit().putString("translation_target", code).apply();
-            if (translationBridge != null) translationBridge.setTargetLanguage(code);
-            pageTranslated = false;
-            translateButton.setText("ترجمه");
-            dialog.dismiss();
-            showToast("زبان مقصد ذخیره شد.");
-        }));
-        dialog.show();
+    private int dp(float value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
     private void launchFileChooser(WebChromeClient.FileChooserParams params) throws IOException {
@@ -1092,6 +720,7 @@ public final class MainActivity extends Activity {
         Intent documentPicker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         documentPicker.addCategory(Intent.CATEGORY_OPENABLE);
         documentPicker.setType(acceptedTypes.length == 1 ? acceptedTypes[0] : "*/*");
+        documentPicker.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         if (acceptedTypes.length > 1) {
             documentPicker.putExtra(Intent.EXTRA_MIME_TYPES, acceptedTypes);
         }
@@ -1101,23 +730,19 @@ public final class MainActivity extends Activity {
 
         Intent chooser = Intent.createChooser(documentPicker, "انتخاب فایل");
         ArrayList<Intent> extraIntents = new ArrayList<>();
-
         if (acceptsImage) {
             Intent cameraIntent = createCameraIntent();
             if (cameraIntent != null) extraIntents.add(cameraIntent);
         }
-
         if (acceptsAudio) {
             Intent recorderIntent = new Intent("android.provider.MediaStore.RECORD_SOUND");
             if (recorderIntent.resolveActivity(getPackageManager()) != null) {
                 extraIntents.add(recorderIntent);
             }
         }
-
         if (!extraIntents.isEmpty()) {
             chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, extraIntents.toArray(new Intent[0]));
         }
-
         startActivityForResult(chooser, REQUEST_FILE_CHOOSER);
     }
 
@@ -1127,7 +752,7 @@ public final class MainActivity extends Activity {
 
         File captureDir = new File(getCacheDir(), "captures");
         if (!captureDir.exists() && !captureDir.mkdirs()) {
-            throw new IOException("Cannot create capture directory");
+            throw new IOException("Cannot create camera capture directory");
         }
         cameraOutputFile = File.createTempFile("site_photo_", ".jpg", captureDir);
         cameraOutputUri = FileProvider.getUriForFile(
@@ -1135,9 +760,10 @@ public final class MainActivity extends Activity {
                 getPackageName() + ".fileprovider",
                 cameraOutputFile
         );
-
         capture.putExtra(MediaStore.EXTRA_OUTPUT, cameraOutputUri);
-        capture.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        capture.setClipData(ClipData.newRawUri("camera-output", cameraOutputUri));
+        capture.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
         return capture;
     }
 
@@ -1148,9 +774,7 @@ public final class MainActivity extends Activity {
                 if (raw == null) continue;
                 for (String part : raw.split(",")) {
                     String value = part.trim().toLowerCase(Locale.ROOT);
-                    if (value.matches("[a-z0-9.+*-]+/[a-z0-9.+*-]+")) {
-                        types.add(value);
-                    }
+                    if (value.matches("[a-z0-9.+*-]+/[a-z0-9.+*-]+")) types.add(value);
                 }
             }
         }
@@ -1176,10 +800,12 @@ public final class MainActivity extends Activity {
                 results = new Uri[]{cameraOutputUri};
             } else if (data != null && data.getClipData() != null) {
                 ClipData clipData = data.getClipData();
-                results = new Uri[clipData.getItemCount()];
+                ArrayList<Uri> selected = new ArrayList<>(clipData.getItemCount());
                 for (int i = 0; i < clipData.getItemCount(); i++) {
-                    results[i] = clipData.getItemAt(i).getUri();
+                    Uri item = clipData.getItemAt(i).getUri();
+                    if (item != null) selected.add(item);
                 }
+                if (!selected.isEmpty()) results = selected.toArray(new Uri[0]);
             } else if (data != null && data.getData() != null) {
                 results = new Uri[]{data.getData()};
             }
@@ -1193,7 +819,24 @@ public final class MainActivity extends Activity {
         boolean selectedCameraFile = results != null && results.length > 0
                 && cameraOutputUri != null && cameraOutputUri.equals(results[0]);
         if (!selectedCameraFile && cameraOutputFile != null) {
-            // An unused camera capture should not remain in the app cache.
+            //noinspection ResultOfMethodCallIgnored
+            cameraOutputFile.delete();
+        }
+        cameraOutputUri = null;
+        cameraOutputFile = null;
+    }
+
+    private void clearPendingFileChooser() {
+        if (filePathCallback != null) {
+            ValueCallback<Uri[]> callback = filePathCallback;
+            filePathCallback = null;
+            try {
+                callback.onReceiveValue(null);
+            } catch (RuntimeException ignored) {
+                // The WebView may already have been destroyed with its renderer.
+            }
+        }
+        if (cameraOutputFile != null) {
             //noinspection ResultOfMethodCallIgnored
             cameraOutputFile.delete();
         }
@@ -1202,7 +845,8 @@ public final class MainActivity extends Activity {
     }
 
     private boolean isUsableUri(Uri uri) {
-        try (android.os.ParcelFileDescriptor descriptor = getContentResolver().openFileDescriptor(uri, "r")) {
+        try (android.os.ParcelFileDescriptor descriptor =
+                     getContentResolver().openFileDescriptor(uri, "r")) {
             return descriptor != null && descriptor.getStatSize() > 0;
         } catch (Exception ignored) {
             return false;
@@ -1211,6 +855,10 @@ public final class MainActivity extends Activity {
 
     private void handleWebPermissionRequest(PermissionRequest request) {
         if (request == null) return;
+        if (isFinishing() || isDestroyed()) {
+            request.deny();
+            return;
+        }
         if (pendingWebPermissionRequest != null) {
             request.deny();
             return;
@@ -1222,8 +870,12 @@ public final class MainActivity extends Activity {
 
         ArrayList<String> allowedResources = new ArrayList<>();
         for (String resource : request.getResources()) {
+            // Explicitly allow only resources implemented by this host. Never
+            // pass request.getResources() wholesale: future WebView resources
+            // must remain denied until deliberately reviewed and integrated.
             if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)
-                    || PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resource)) {
+                    || PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resource)
+                    || PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID.equals(resource)) {
                 allowedResources.add(resource);
             }
         }
@@ -1243,11 +895,18 @@ public final class MainActivity extends Activity {
             if (requested.length() > 0) requested.append(" و ");
             requested.append("میکروفون");
         }
+        if (allowedResources.contains(PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID)) {
+            if (requested.length() > 0) requested.append(" و ");
+            requested.append("شناسهٔ رسانهٔ محافظت‌شده (DRM/EME)");
+        }
         String origin = request.getOrigin().toString();
-
+        String explanation = "برای استفاده از " + requested + " اجازه می‌دهی؟";
+        if (allowedResources.contains(PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID)) {
+            explanation += "\n\nاین اجازه فقط دسترسی مبدأ به قابلیت شناسهٔ رسانهٔ محافظت‌شده را فعال می‌کند؛ پخش DRM به پشتیبانی دستگاه، CDM، کدک و سرور لایسنس هم وابسته است.";
+        }
         pendingPermissionDialog = new AlertDialog.Builder(this)
                 .setTitle("درخواست دسترسی صفحه")
-                .setMessage(origin + "\n\nبرای استفاده از " + requested + " اجازه می‌دهی؟")
+                .setMessage(origin + "\n\n" + explanation)
                 .setNegativeButton("رد کردن", (dialog, which) -> denyPendingWebPermission(request))
                 .setPositiveButton("اجازه", (dialog, which) -> requestWebAndroidPermissions(request))
                 .setOnCancelListener(dialog -> denyPendingWebPermission(request))
@@ -1276,8 +935,8 @@ public final class MainActivity extends Activity {
         if (androidPermissions.isEmpty()) {
             grantPendingWebResources(request);
         } else {
-            String[] permissions = androidPermissions.stream().distinct().toArray(String[]::new);
-            requestPermissions(permissions, REQUEST_WEB_PERMISSIONS);
+            requestPermissions(androidPermissions.stream().distinct().toArray(String[]::new),
+                    REQUEST_WEB_PERMISSIONS);
         }
     }
 
@@ -1295,13 +954,96 @@ public final class MainActivity extends Activity {
                     == PackageManager.PERMISSION_GRANTED) {
                 grantedResources.add(resource);
             }
+            // This resource requires the origin-specific WebView consent above,
+            // but no Android runtime permission of its own. The EME/CDM and
+            // license path must still be supported by the provider and device.
+            if (PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID.equals(resource)) {
+                grantedResources.add(resource);
+            }
         }
         pendingWebPermissionRequest = null;
         pendingWebResources = new String[0];
-        if (grantedResources.isEmpty()) {
-            request.deny();
-        } else {
-            request.grant(grantedResources.toArray(new String[0]));
+        if (grantedResources.isEmpty()) request.deny();
+        else request.grant(grantedResources.toArray(new String[0]));
+    }
+
+    private void showGeolocationPermissionPrompt(
+            String origin,
+            GeolocationPermissions.Callback callback
+    ) {
+        if (callback == null) return;
+        if (isFinishing() || isDestroyed() || TextUtils.isEmpty(origin)
+                || !isSecureOrigin(Uri.parse(origin))) {
+            invokeGeolocationCallback(callback, origin, false);
+            return;
+        }
+        if (pendingGeolocationCallback != null) {
+            invokeGeolocationCallback(callback, origin, false);
+            return;
+        }
+
+        pendingGeolocationOrigin = origin;
+        pendingGeolocationCallback = callback;
+        pendingGeolocationDialog = new AlertDialog.Builder(this)
+                .setTitle("درخواست موقعیت مکانی")
+                .setMessage(origin + "\n\nاین وب‌سایت درخواست دسترسی به موقعیت مکانی دارد. اجازه می‌دهی؟")
+                .setNegativeButton("رد کردن", (dialog, which) -> finishPendingGeolocation(false))
+                .setPositiveButton("اجازه", (dialog, which) -> requestAndroidLocationPermission())
+                .setOnCancelListener(dialog -> finishPendingGeolocation(false))
+                .create();
+        pendingGeolocationDialog.show();
+    }
+
+    private void requestAndroidLocationPermission() {
+        pendingGeolocationDialog = null;
+        if (pendingGeolocationCallback == null) return;
+
+        boolean hasCoarse = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED;
+        boolean hasFine = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED;
+
+        if (hasCoarse || hasFine) {
+            finishPendingGeolocation(true);
+            return;
+        }
+
+        requestPermissions(
+                new String[]{
+                        Manifest.permission.ACCESS_COARSE_LOCATION,
+                        Manifest.permission.ACCESS_FINE_LOCATION
+                },
+                REQUEST_GEOLOCATION_PERMISSION
+        );
+    }
+
+    private void finishPendingGeolocation(boolean allow) {
+        GeolocationPermissions.Callback callback = pendingGeolocationCallback;
+        String origin = pendingGeolocationOrigin;
+        pendingGeolocationCallback = null;
+        pendingGeolocationOrigin = null;
+
+        if (pendingGeolocationDialog != null) {
+            AlertDialog dialog = pendingGeolocationDialog;
+            pendingGeolocationDialog = null;
+            dialog.setOnCancelListener(null);
+            dialog.dismiss();
+        }
+
+        if (callback != null) invokeGeolocationCallback(callback, origin, allow);
+    }
+
+    private void invokeGeolocationCallback(
+            GeolocationPermissions.Callback callback,
+            String origin,
+            boolean allow
+    ) {
+        try {
+            callback.invoke(origin, allow, false);
+        } catch (RuntimeException ignored) {
+            // The WebView may have navigated away or its renderer may have exited.
         }
     }
 
@@ -1310,7 +1052,30 @@ public final class MainActivity extends Activity {
         pendingWebPermissionRequest = null;
         pendingWebResources = new String[0];
         pendingPermissionDialog = null;
-        request.deny();
+        try {
+            request.deny();
+        } catch (RuntimeException ignored) {
+            // The browser request can be canceled concurrently by the renderer.
+        }
+    }
+
+    private void clearPendingWebPermission(boolean deny) {
+        PermissionRequest request = pendingWebPermissionRequest;
+        pendingWebPermissionRequest = null;
+        pendingWebResources = new String[0];
+        if (pendingPermissionDialog != null) {
+            AlertDialog dialog = pendingPermissionDialog;
+            pendingPermissionDialog = null;
+            dialog.setOnCancelListener(null);
+            dialog.dismiss();
+        }
+        if (deny && request != null) {
+            try {
+                request.deny();
+            } catch (RuntimeException ignored) {
+                // The provider may already have canceled the request with its renderer.
+            }
+        }
     }
 
     private boolean isSecureOrigin(Uri origin) {
@@ -1320,15 +1085,48 @@ public final class MainActivity extends Activity {
     }
 
     @Override
-    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+    public void onRequestPermissionsResult(
+            int requestCode,
+            String[] permissions,
+            int[] grantResults
+    ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode != REQUEST_WEB_PERMISSIONS || pendingWebPermissionRequest == null) return;
 
-        PermissionRequest request = pendingWebPermissionRequest;
-        grantPendingWebResources(request);
+        if (requestCode == REQUEST_DOWNLOAD_PERMISSION) {
+            downloadPermissionRequestPending = false;
+            ArrayList<DownloadSpec> downloads = new ArrayList<>(pendingDownloads);
+            pendingDownloads.clear();
+            if (grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                for (DownloadSpec download : downloads) enqueueDownloadNow(download);
+            } else if (!downloads.isEmpty()) {
+                showToast("مجوز ذخیرهٔ دانلود داده نشد.");
+            }
+            return;
+        }
+
+        if (requestCode == REQUEST_GEOLOCATION_PERMISSION) {
+            boolean hasCoarse = ContextCompat.checkSelfPermission(
+                    this, Manifest.permission.ACCESS_COARSE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED;
+            boolean hasFine = ContextCompat.checkSelfPermission(
+                    this, Manifest.permission.ACCESS_FINE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED;
+            finishPendingGeolocation(hasCoarse || hasFine);
+            return;
+        }
+
+        if (requestCode == REQUEST_WEB_PERMISSIONS && pendingWebPermissionRequest != null) {
+            grantPendingWebResources(pendingWebPermissionRequest);
+        }
     }
 
-    private void enqueueDownload(String url, String userAgent, String contentDisposition, String mimeType) {
+    private void enqueueDownload(
+            String url,
+            String userAgent,
+            String contentDisposition,
+            String mimeType
+    ) {
         Uri uri = Uri.parse(url);
         String scheme = uri.getScheme();
         if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
@@ -1336,23 +1134,58 @@ public final class MainActivity extends Activity {
             return;
         }
 
+        DownloadSpec download = new DownloadSpec(
+                url,
+                userAgent,
+                contentDisposition,
+                mimeType,
+                webView == null ? null : webView.getUrl()
+        );
+
+        // Public Downloads needs WRITE_EXTERNAL_STORAGE on Android 8/9 only.
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P
+                && ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                != PackageManager.PERMISSION_GRANTED) {
+            pendingDownloads.add(download);
+            if (!downloadPermissionRequestPending) {
+                downloadPermissionRequestPending = true;
+                requestPermissions(
+                        new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE},
+                        REQUEST_DOWNLOAD_PERMISSION
+                );
+            }
+            return;
+        }
+        enqueueDownloadNow(download);
+    }
+
+    private void enqueueDownloadNow(DownloadSpec download) {
         try {
-            String fileName = android.webkit.URLUtil.guessFileName(url, contentDisposition, mimeType);
+            String fileName = android.webkit.URLUtil.guessFileName(
+                    download.url,
+                    download.contentDisposition,
+                    download.mimeType
+            );
             fileName = sanitizeFileName(fileName);
-            DownloadManager.Request request = new DownloadManager.Request(uri);
+            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(download.url));
             request.setTitle(fileName);
             request.setDescription("در حال دریافت فایل");
-            request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            request.setNotificationVisibility(
+                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+            );
             request.setAllowedOverMetered(true);
             request.setAllowedOverRoaming(false);
             request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
-            if (!TextUtils.isEmpty(mimeType)) request.setMimeType(mimeType);
-            if (!TextUtils.isEmpty(userAgent)) request.addRequestHeader("User-Agent", userAgent);
+            if (!TextUtils.isEmpty(download.mimeType)) request.setMimeType(download.mimeType);
+            if (!TextUtils.isEmpty(download.userAgent)) {
+                request.addRequestHeader("User-Agent", download.userAgent);
+            }
 
-            String cookie = CookieManager.getInstance().getCookie(url);
+            String cookie = CookieManager.getInstance().getCookie(download.url);
             if (!TextUtils.isEmpty(cookie)) request.addRequestHeader("Cookie", cookie);
-            String referer = webView.getUrl();
-            if (!TextUtils.isEmpty(referer)) request.addRequestHeader("Referer", referer);
+            if (!TextUtils.isEmpty(download.referer)) {
+                request.addRequestHeader("Referer", download.referer);
+            }
 
             DownloadManager manager = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
             if (manager == null) throw new IllegalStateException("Download service unavailable");
@@ -1375,13 +1208,103 @@ public final class MainActivity extends Activity {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
     }
 
-    @Override
-    public void onBackPressed() {
-        if (webView != null && webView.canGoBack()) {
+    private void detachAndDestroyWebView(WebView view) {
+        if (view == null) return;
+        if (view.getParent() instanceof ViewGroup) {
+            ((ViewGroup) view.getParent()).removeView(view);
+        }
+        view.stopLoading();
+        view.setDownloadListener(null);
+        view.setWebChromeClient(null);
+        view.setWebViewClient(null);
+        view.destroy();
+    }
+
+    private static final class DownloadSpec {
+        final String url;
+        final String userAgent;
+        final String contentDisposition;
+        final String mimeType;
+        final String referer;
+
+        DownloadSpec(
+                String url,
+                String userAgent,
+                String contentDisposition,
+                String mimeType,
+                String referer
+        ) {
+            this.url = url;
+            this.userAgent = userAgent;
+            this.contentDisposition = contentDisposition;
+            this.mimeType = mimeType;
+            this.referer = referer;
+        }
+    }
+
+    /**
+     * Register a platform Back callback only while this Activity has an in-app
+     * Back action. At the root page the system keeps its normal Back-to-home
+     * behavior and predictive transition.
+     */
+    private void updateBackCallbackRegistration() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
+        if (activityDestroyed || isFinishing() || isDestroyed()) {
+            if (platformBackHandler != null) {
+                platformBackHandler.unregister();
+                platformBackHandler = null;
+            }
+            return;
+        }
+        boolean needsCustomBack = fullscreenCustomView != null
+                || (webView != null && webView.canGoBack());
+
+        if (needsCustomBack && platformBackHandler == null) {
+            // Isolate API-33-only platform types in a separate class so API 26-32
+            // devices never need to resolve android.window classes.
+            platformBackHandler = new PlatformBackHandler(this, this::handleBackNavigation);
+        } else if (!needsCustomBack && platformBackHandler != null) {
+            platformBackHandler.unregister();
+            platformBackHandler = null;
+        }
+    }
+
+    private void handleBackNavigation() {
+        if (fullscreenCustomView != null) {
+            hideFullscreenCustomView(true);
+        } else if (webView != null && webView.canGoBack()) {
             webView.goBack();
         } else {
-            super.onBackPressed();
+            // Normally the platform callback is unregistered at the root.
+            finish();
         }
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        handleBackNavigation();
+    }
+
+    @Override
+    public void onUserInteraction() {
+        super.onUserInteraction();
+        lastUserInteractionAtMs = android.os.SystemClock.elapsedRealtime();
+    }
+
+    /**
+     * Consumes one recent Android-dispatched user interaction. This native
+     * check prevents page scripts from opening repeated share sheets by calling
+     * the injected message object directly instead of navigator.share().
+     */
+    boolean consumeRecentUserInteraction() {
+        long now = android.os.SystemClock.elapsedRealtime();
+        long elapsed = now - lastUserInteractionAtMs;
+        if (lastUserInteractionAtMs == 0L || elapsed < 0L || elapsed > 5000L) {
+            return false;
+        }
+        lastUserInteractionAtMs = 0L;
+        return true;
     }
 
     @Override
@@ -1404,32 +1327,28 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        if (filePathCallback != null) {
-            filePathCallback.onReceiveValue(null);
-            filePathCallback = null;
+        activityDestroyed = true;
+        updateBackCallbackRegistration();
+        hideFullscreenCustomView(false);
+        clearPendingFileChooser();
+        clearPendingWebPermission(true);
+        finishPendingGeolocation(false);
+        pendingDownloads.clear();
+        downloadPermissionRequestPending = false;
+
+        for (WebView popup : new ArrayList<>(transientPopupViews)) {
+            destroyPopup(popup);
         }
-        if (pendingWebPermissionRequest != null) {
-            pendingWebPermissionRequest.deny();
-            pendingWebPermissionRequest = null;
-        }
-        if (pendingPermissionDialog != null) {
-            pendingPermissionDialog.dismiss();
-            pendingPermissionDialog = null;
-        }
-        if (proxyDiscovery != null) {
-            proxyDiscovery.close();
-            proxyDiscovery = null;
-        }
-        if (translationBridge != null) {
-            translationBridge.close();
-            translationBridge = null;
-        }
+        transientPopupViews.clear();
+
+        // The startup callback owns final executor shutdown if initialization is
+        // still in flight. Shutting it down here could reject provider startup work.
+        if (webViewStartupComplete) shutdownWebViewStartupExecutor();
+
         if (webView != null) {
-            webView.stopLoading();
-            webView.setWebChromeClient(null);
-            webView.setWebViewClient(null);
-            webView.destroy();
+            WebView old = webView;
             webView = null;
+            detachAndDestroyWebView(old);
         }
         super.onDestroy();
     }
