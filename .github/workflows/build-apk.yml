@@ -79,19 +79,19 @@ jobs:
                   or any(ord(ch) < 32 for ch in app_name)
                   or any(ch in app_name for ch in '<>&"')):
               raise SystemExit("app_name must be 1..40 printable characters and cannot contain XML markup characters")
-          if not re.fullmatch(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+", package_id):
+          if not re.fullmatch(r"[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+", package_id):
               raise SystemExit("package_id must look like com.example.portal.accountone and must be unique for side-by-side installs")
-          if not re.fullmatch(r"[0-9]+\.[0-9]+(\.[0-9]+)?([+-][A-Za-z0-9.-]+)?", app_version):
+          if not re.fullmatch(r"[0-9]+\\.[0-9]+(\\.[0-9]+)?([+-][A-Za-z0-9.-]+)?", app_version):
               raise SystemExit("app_version must look like 1.0.0")
           if not version_code.isdigit() or not (1 <= int(version_code) <= 2100000000):
               raise SystemExit("version_code must be an integer between 1 and 2100000000")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write("site_url_b64=" + base64.b64encode(site_url.encode()).decode() + "\n")
-              out.write("app_name=" + app_name + "\n")
-              out.write("package_id=" + package_id + "\n")
-              out.write("app_version=" + app_version + "\n")
-              out.write("version_code=" + version_code + "\n")
+              out.write("site_url_b64=" + base64.b64encode(site_url.encode()).decode() + "\\n")
+              out.write("app_name=" + app_name + "\\n")
+              out.write("package_id=" + package_id + "\\n")
+              out.write("app_version=" + app_version + "\\n")
+              out.write("version_code=" + version_code + "\\n")
           PY
 
       - name: Set up JDK 17
@@ -109,7 +109,7 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
-          packages: 'platforms;android-36 build-tools;36.0.0'
+          packages: 'platforms;android-37 build-tools;36.0.0'
 
       - name: Prepare persistent signing key (optional)
         id: signing
@@ -149,12 +149,12 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          gradle --no-daemon --stacktrace \
-            :app:assembleRelease \
-            -PSITE_URL_B64="$SITE_URL_B64" \
-            -PAPP_NAME="$APP_NAME" \
-            -PAPP_ID="$APP_ID" \
-            -PAPP_VERSION="$APP_VERSION" \
+          gradle --no-daemon --stacktrace \\
+            :app:assembleRelease \\
+            -PSITE_URL_B64="$SITE_URL_B64" \\
+            -PAPP_NAME="$APP_NAME" \\
+            -PAPP_ID="$APP_ID" \\
+            -PAPP_VERSION="$APP_VERSION" \\
             -PAPP_VERSION_CODE="$APP_VERSION_CODE"
 
           mkdir -p dist
@@ -170,13 +170,14 @@ jobs:
           {
             echo "## APK build complete"
             echo "- App: $APP_NAME"
-            echo "- Package: \`$APP_ID\`"
+            echo "- Package: `$APP_ID`"
             echo "- Version: $APP_VERSION ($APP_VERSION_CODE)"
             echo "- Min Android: API 28 (Android 9)"
+            echo "- Compile SDK: API 37; Target SDK: API 36"
             echo "- Build: R8 minified + resource-shrunk release"
             echo "- Signing: $signing_label"
-            echo "- APK: \`$output_name\`"
-            echo "- SHA-256: \`$apk_sha256\`"
+            echo "- APK: `$output_name`"
+            echo "- SHA-256: `$apk_sha256`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK artifact
