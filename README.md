@@ -40,6 +40,10 @@ When those secrets are absent, Actions signs the APK with the runner's debug key
 - Web camera/microphone requests are limited to HTTPS origins and show an in-app origin-specific consent dialog before Android runtime permission is requested.
 - HTTP/HTTPS downloads use Android `DownloadManager` and include the WebView user agent and available cookies.
 - Full dark Android shell plus WebView algorithmic darkening when supported by the installed WebView.
+- Pull-to-refresh using AndroidX SwipeRefreshLayout; it reloads the existing WebView and keeps the current app storage/session.
+- Optional in-app HTTP/HTTPS proxy configuration for WebView traffic, with comma-separated bypass rules. Availability depends on the installed Android System WebView. This does not proxy Android DownloadManager downloads, and authenticated proxy credentials are not supported by this settings UI.
+- On-device page translation from the toolbar. Source language is detected automatically and the target defaults to Persian (fa), configurable with an ML Kit language tag. Translation models are downloaded on demand (roughly 30 MB per model) and run locally after download; translated page text is not sent to a translation website. This first implementation translates eligible text nodes in the top-level document; it does not translate text embedded in images/canvas, form controls, or cross-origin iframes, and newly inserted dynamic content may require translating again.
+- Inline video autoplay is enabled to improve sites that use muted hover previews. This cannot guarantee previews on every site: site-specific JavaScript, media codecs, DRM, mixed-content policy, and server-side restrictions still apply.
 - Hardware acceleration is enabled. If Android kills a WebView renderer under memory pressure, the app tears down and recreates the view instead of retaining a dead renderer.
 - Mixed content, cleartext traffic, local file access from web content, app backup and WebView debugging are disabled.
 
@@ -56,6 +60,6 @@ When those secrets are absent, Actions signs the APK with the runner's debug key
 ## Build stack
 
 - Android Gradle Plugin 9.5.3 / Gradle 9.6.0 / JDK 17
-- Android compile SDK 37 / target SDK 36; **minimum SDK 28**
+- Android compile SDK 37 / target SDK 36; **minimum SDK 26**
 - AndroidX WebKit 1.18.0 and AndroidX Core 1.19.1
 - Java Android host; no Compose, bundled Chromium, NDK or custom native `.so` libraries
