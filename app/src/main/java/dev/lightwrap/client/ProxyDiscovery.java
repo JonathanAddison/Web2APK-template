@@ -318,7 +318,6 @@ public final class ProxyDiscovery implements AutoCloseable {
                     if (TextUtils.isEmpty(country) && names != null) country = names.optString("en", "");
                 }
             }
-            JSONObject latency = item.optJSONObject("timeout");
             result.add(new Candidate(host, port, country, countryCode, sourceName));
         }
         return result;
@@ -352,7 +351,7 @@ public final class ProxyDiscovery implements AutoCloseable {
         long started = System.nanoTime();
         try {
             Proxy proxy = new Proxy(Proxy.Type.HTTP,
-                    InetSocketAddress.createUnresolved(candidate.host, candidate.port));
+                    new InetSocketAddress(candidate.host, candidate.port));
             connection = (HttpURLConnection) new URL(VERIFY_URL).openConnection(proxy);
             connection.setConnectTimeout(CONNECT_TIMEOUT_MS);
             connection.setReadTimeout(READ_TIMEOUT_MS);
