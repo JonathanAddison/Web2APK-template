@@ -260,6 +260,7 @@ public final class MainActivity extends Activity {
                 progressBar.setVisibility(View.VISIBLE);
                 progressBar.setProgress(5);
                 pageTranslated = false;
+                if (translationBridge != null) translationBridge.cancelPendingTranslation();
                 if (translateButton != null) translateButton.setText("ترجمه");
                 super.onPageStarted(view, url, favicon);
             }
@@ -618,24 +619,27 @@ public final class MainActivity extends Activity {
         language.setInputType(InputType.TYPE_CLASS_TEXT);
         language.setHint("کد زبان مانند fa، en، de");
         language.setText(preferences.getString("translation_target", "fa"));
-        new AlertDialog.Builder(this)
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("زبان مقصد ترجمه")
                 .setMessage("کد زبان مقصد را وارد کن. زبان مبدأ هر صفحه خودکار تشخیص داده می‌شود.")
                 .setView(language)
                 .setNegativeButton("انصراف", null)
-                .setPositiveButton("ذخیره", (dialog, which) -> {
-                    String code = language.getText().toString().trim().toLowerCase(Locale.ROOT);
-                    if (!PageTranslationBridge.isSupportedLanguage(code)) {
-                        showToast("این زبان در مدل ترجمه پشتیبانی نمی‌شود.");
-                        return;
-                    }
-                    preferences.edit().putString("translation_target", code).apply();
-                    if (translationBridge != null) translationBridge.setTargetLanguage(code);
-                    pageTranslated = false;
-                    translateButton.setText("ترجمه");
-                    showToast("زبان مقصد ذخیره شد.");
-                })
-                .show();
+                .setPositiveButton("ذخیره", null)
+                .create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String code = language.getText().toString().trim().toLowerCase(Locale.ROOT);
+            if (!PageTranslationBridge.isSupportedLanguage(code)) {
+                language.setError("کد زبان پشتیبانی نمی‌شود؛ نمونه: fa، en، de");
+                return;
+            }
+            preferences.edit().putString("translation_target", code).apply();
+            if (translationBridge != null) translationBridge.setTargetLanguage(code);
+            pageTranslated = false;
+            translateButton.setText("ترجمه");
+            dialog.dismiss();
+            showToast("زبان مقصد ذخیره شد.");
+        }));
+        dialog.show();
     }
 
     private void launchFileChooser(WebChromeClient.FileChooserParams params) throws IOException {
