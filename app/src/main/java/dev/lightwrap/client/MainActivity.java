@@ -557,7 +557,7 @@ public final class MainActivity extends Activity {
         Button addSource = proxyButton("+ افزودن");
         sourceHeader.addView(addSource);
         sourceCard.addView(sourceHeader);
-        TextView sourceHint = proxyText("منابع فعال در اسکن بعدی خوانده می‌شوند. URL باید HTTPS باشد.", 12,
+        TextView sourceHint = proxyText("منابع فعال در اسکن بعدی خوانده می‌شوند. URL باید HTTPS و پاسخ آن JSON آرایه‌ای یا متن host:port باشد.", 12,
                 Color.rgb(145, 165, 174), false);
         sourceCard.addView(sourceHint);
         LinearLayout sourceRows = new LinearLayout(this);
@@ -843,9 +843,10 @@ public final class MainActivity extends Activity {
                     .putString("proxy_selected_country", entry.country)
                     .putString("proxy_selected_country_code", entry.countryCode)
                     .apply();
-            enabledSwitch.setChecked(true);
+            boolean wasEnabled = enabledSwitch.isChecked();
+            if (!wasEnabled) enabledSwitch.setChecked(true);
+            else applyProxySettings(true, null);
             selectedLabel.setText("اتصال فعلی: " + entry.endpoint());
-            applyProxySettings(true, null);
             manager.dismiss();
         });
         row.addView(use);
