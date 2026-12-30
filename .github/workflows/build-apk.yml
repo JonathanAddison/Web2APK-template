@@ -94,6 +94,15 @@ jobs:
               out.write("version_code=" + version_code + "\n")
           PY
 
+      - name: Generate launcher icons from website
+        shell: bash
+        env:
+          SITE_URL: ${{ inputs.site_url }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check --quiet Pillow
+          python3 scripts/generate_icons.py
+
       - name: Set up JDK 17
         uses: actions/setup-java@v6
         with:
