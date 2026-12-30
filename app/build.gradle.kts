@@ -81,4 +81,10 @@ android {
 dependencies {
     implementation("androidx.core:core:1.19.1")
     implementation("androidx.webkit:webkit:1.18.0")
+    implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.2.0")
+
+    // On-device page translation: language identification is bundled (~900 KB);
+    // translation language models are downloaded on demand and are not bundled in the APK.
+    implementation("com.google.mlkit:language-id:17.0.6")
+    implementation("com.google.mlkit:translate:17.0.3")
 }
