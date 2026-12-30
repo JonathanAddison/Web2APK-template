@@ -31,6 +31,7 @@ import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceError;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -136,7 +137,7 @@ public final class MainActivity extends Activity {
 
         webView = new WebView(this);
         webView.setBackgroundColor(Color.BLACK);
-        swipeRefreshLayout.addView(webView, new SwipeRefreshLayout.LayoutParams(
+        swipeRefreshLayout.addView(webView, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
         ));
@@ -273,6 +274,15 @@ public final class MainActivity extends Activity {
             }
 
             @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request.isForMainFrame()) {
+                    if (swipeRefreshLayout != null) swipeRefreshLayout.setRefreshing(false);
+                    progressBar.setVisibility(View.GONE);
+                }
+                super.onReceivedError(view, request, error);
+            }
+
+            @Override
             public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
                 // A Chromium renderer can be reclaimed by Android under memory pressure.
                 // Tear down the dead view completely and recreate it rather than leaving
@@ -300,7 +310,7 @@ public final class MainActivity extends Activity {
 
                 webView = new WebView(MainActivity.this);
                 webView.setBackgroundColor(Color.BLACK);
-                swipeRefreshLayout.addView(webView, 0, new SwipeRefreshLayout.LayoutParams(
+                swipeRefreshLayout.addView(webView, 0, new ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
                 ));
