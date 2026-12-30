@@ -63,13 +63,15 @@ public final class ProxyDiscovery implements AutoCloseable {
         }
 
         public String endpoint() {
-            return "http://" + ip + ":" + port;
+            String host = ip.contains(":") ? "[" + ip + "]" : ip;
+            return "http://" + host + ":" + port;
         }
 
         public String displayName() {
             String location = TextUtils.isEmpty(country) ? "کشور نامشخص" : country;
             if (!TextUtils.isEmpty(countryCode)) location += " (" + countryCode + ")";
-            return location + " · " + verifiedLatencyMs + " ms · " + ip + ":" + port;
+            String host = ip.contains(":") ? "[" + ip + "]" : ip;
+            return location + " · " + verifiedLatencyMs + " ms · " + host + ":" + port;
         }
     }
 
