@@ -107,8 +107,8 @@ public final class ProxySourceStore {
         ));
         result.add(new Source(
                 "builtin-monosans",
-                "monosans · verified HTTP catalog",
-                "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies.json",
+                "monosans · hourly rechecked HTTP",
+                "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
                 true
         ));
         result.add(new Source(
