@@ -787,7 +787,7 @@ public final class MainActivity extends Activity {
                     StringBuilder output = new StringBuilder();
                     for (String line : logLines) output.append("› ").append(line).append('\n');
                     liveLog.setText(output.toString());
-                    if (event.result != null) {
+                    if (event.result != null && discovered.size() < 60) {
                         discovered.add(event.result);
                         addProxyResultRow(resultRows, event.result, selectedLabel, enabledSwitch, manager);
                     }
