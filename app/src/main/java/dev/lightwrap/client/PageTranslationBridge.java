@@ -64,6 +64,10 @@ public final class PageTranslationBridge {
     @JavascriptInterface
     public void translatePage(String textArrayJson) {
         final String payload = textArrayJson == null ? "[]" : textArrayJson;
+        if (payload.length() > 50000) {
+            activity.runOnUiThread(() -> report(false, "حجم متن صفحه برای ترجمه بیش از حد است."));
+            return;
+        }
         activity.runOnUiThread(() -> beginTranslation(payload));
     }
 
@@ -84,7 +88,7 @@ public final class PageTranslationBridge {
         }
 
         StringBuilder sample = new StringBuilder();
-        for (int i = 0; i < texts.length() && sample.length() < 1600; i++) {
+        for (int i = 0; i < texts.length() && sample.length() < 200; i++) {
             String value = texts.optString(i, "");
             if (!value.isEmpty()) sample.append(value).append(' ');
         }
