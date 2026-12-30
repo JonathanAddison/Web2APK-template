@@ -172,7 +172,7 @@ jobs:
             echo "- App: $APP_NAME"
             echo "- Package: `$APP_ID`"
             echo "- Version: $APP_VERSION ($APP_VERSION_CODE)"
-            echo "- Min Android: API 28 (Android 9)"
+            echo "- Min Android: API 26 (Android 8.0)"
             echo "- Compile SDK: API 37; Target SDK: API 36"
             echo "- Build: R8 minified + resource-shrunk release"
             echo "- Signing: $signing_label"
