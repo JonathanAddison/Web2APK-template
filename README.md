@@ -45,7 +45,7 @@ When those secrets are absent, Actions signs the APK with the runner's debug key
 
 ## Compatibility, performance and limits
 
-- **Minimum Android: API 28 (Android 9).** Compile/target SDK: 36.
+- **Minimum Android: API 28 (Android 9). Compile SDK: 37; target SDK: 36.** Compile SDK is upgraded to satisfy AndroidX Core 1.19.1. Keeping target SDK at 36 avoids opting into API 37 target behavior solely for compiling against the newer APIs.
 - The APK does not bundle Chromium or an NDK library. Android System WebView supplies the Chromium renderer and is updated independently by the device vendor / Play Store. This keeps the APK small and lets it use a newer engine without rebuilding the wrapper. The installed WebView provider and Android version still determine which browser APIs are available.
 - WebView is not identical to the full Chrome browser. Sites that require browser-only APIs, unsupported DRM, custom certificates, special WebAuthn/Passkey flows, WebUSB/WebBluetooth, or browser extensions may not behave exactly as they do in Chrome. No generic wrapper can guarantee that every site accepts WebView or never throttles / blocks it.
 - Actual smoothness depends on the device GPU/RAM, installed WebView version, network, and the site's JavaScript. The wrapper avoids embedding a second browser engine and keeps its native layer small; it cannot make a server-heavy page or poorly optimized website render instantly.
@@ -56,6 +56,6 @@ When those secrets are absent, Actions signs the APK with the runner's debug key
 ## Build stack
 
 - Android Gradle Plugin 9.5.3 / Gradle 9.6.0 / JDK 17
-- Android compile/target SDK 36; **minimum SDK 28**
-- AndroidX WebKit 1.18.0 (latest stable in the selected stack) and AndroidX Core 1.19.1
+- Android compile SDK 37 / target SDK 36; **minimum SDK 28**
+- AndroidX WebKit 1.18.0 and AndroidX Core 1.19.1
 - Java Android host; no Compose, bundled Chromium, NDK or custom native `.so` libraries
