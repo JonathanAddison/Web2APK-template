@@ -580,10 +580,13 @@ public final class MainActivity extends Activity {
         TextView liveLog = proxyText("گزارش رویدادهای اسکن اینجا نمایش داده می‌شود.", 11,
                 Color.rgb(180, 198, 204), false);
         liveLog.setGravity(Gravity.TOP | Gravity.START);
-        liveLog.setMaxLines(9);
-        liveLog.setMinLines(5);
         liveLog.setBackground(proxyDrawable(Color.rgb(5, 11, 15), dp(12)));
         liveLog.setPadding(dp(12), dp(10), dp(12), dp(10));
+        ScrollView logScroll = new ScrollView(this);
+        logScroll.setFillViewport(true);
+        logScroll.setVerticalScrollBarEnabled(true);
+        logScroll.addView(liveLog, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         liveCard.addView(liveTitle);
         liveCard.addView(liveStatus);
         LinearLayout.LayoutParams statsParams = new LinearLayout.LayoutParams(
@@ -595,9 +598,9 @@ public final class MainActivity extends Activity {
         progressParams.topMargin = dp(10);
         liveCard.addView(liveProgress, progressParams);
         LinearLayout.LayoutParams logParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(170));
         logParams.topMargin = dp(10);
-        liveCard.addView(liveLog, logParams);
+        liveCard.addView(logScroll, logParams);
         LinearLayout.LayoutParams liveCardParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         liveCardParams.topMargin = dp(12);
@@ -787,6 +790,7 @@ public final class MainActivity extends Activity {
                     StringBuilder output = new StringBuilder();
                     for (String line : logLines) output.append("› ").append(line).append('\n');
                     liveLog.setText(output.toString());
+                    logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
                     if (event.result != null && discovered.size() < 60) {
                         discovered.add(event.result);
                         addProxyResultRow(resultRows, event.result, selectedLabel, enabledSwitch, manager);
