@@ -37,6 +37,7 @@ public final class PageTranslationBridge {
     private Translator translator;
     private String targetLanguage;
     private int generation;
+    private boolean requestArmed;
 
     public PageTranslationBridge(
             @NonNull Activity activity,
@@ -61,14 +62,23 @@ public final class PageTranslationBridge {
         closeTranslator();
     }
 
+    /** Arms exactly one bridge call after the user taps the native Translate button. */
+    public void armForUserGesture() {
+        requestArmed = true;
+    }
+
     @JavascriptInterface
     public void translatePage(String textArrayJson) {
         final String payload = textArrayJson == null ? "[]" : textArrayJson;
-        if (payload.length() > 50000) {
-            activity.runOnUiThread(() -> report(false, "حجم متن صفحه برای ترجمه بیش از حد است."));
-            return;
-        }
-        activity.runOnUiThread(() -> beginTranslation(payload));
+        activity.runOnUiThread(() -> {
+            if (!requestArmed) return;
+            requestArmed = false;
+            if (payload.length() > 50000) {
+                report(false, "حجم متن صفحه برای ترجمه بیش از حد است.");
+                return;
+            }
+            beginTranslation(payload);
+        });
     }
 
     private void beginTranslation(String payload) {
@@ -209,6 +219,7 @@ public final class PageTranslationBridge {
 
     public void cancelPendingTranslation() {
         generation++;
+        requestArmed = false;
     }
 
     public void close() {
